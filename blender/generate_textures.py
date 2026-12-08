@@ -73,19 +73,19 @@ def draw_boss_logo(draw, x0, y0, h):
         draw.rounded_rectangle([x, y0, x + lw * 0.95, y0 + s * 0.54], radius=r, fill=ink)
         draw.rounded_rectangle([x, y0 + s * 0.44, x + lw, y0 + s], radius=r, fill=ink)
         # Cut inner holes
-        bg = (237, 238, 239, 255)
+        bg = (244, 246, 245, 255)
         draw.rectangle([x + t, y0 + t * 0.85, x + lw * 0.95 - t * 0.9, y0 + s * 0.45], fill=bg)
         draw.rectangle([x + t, y0 + s * 0.57, x + lw - t * 0.9, y0 + s - t * 0.85], fill=bg)
 
     def draw_O(x):
         draw.rounded_rectangle([x, y0, x + lw, y0 + s], radius=r * 1.4, fill=ink)
-        bg = (237, 238, 239, 255)
+        bg = (244, 246, 245, 255)
         draw.rounded_rectangle([x + t, y0 + t * 0.9, x + lw - t, y0 + s - t * 0.9], radius=r * 0.5, fill=bg)
 
     def draw_S(x):
         draw.rounded_rectangle([x, y0, x + lw, y0 + s * 0.56], radius=r, fill=ink)
         draw.rounded_rectangle([x, y0 + s * 0.42, x + lw, y0 + s], radius=r, fill=ink)
-        bg = (237, 238, 239, 255)
+        bg = (244, 246, 245, 255)
         # Right notch top, left notch bottom
         draw.rectangle([x + t, y0 + t * 0.85, x + lw + 2, y0 + s * 0.42], fill=bg)
         draw.rectangle([x - 2, y0 + s * 0.58, x + lw - t, y0 + s - t * 0.85], fill=bg)
@@ -151,19 +151,20 @@ def make_brushed_aluminum(w, h):
     micro_img = Image.fromarray(np.clip((micro * 42 + 128), 0, 255).astype(np.uint8), mode="L")
     micro_stretched = np.array(micro_img.resize((w, h), Image.Resampling.BILINEAR), dtype=np.float32) - 128.0
 
-    # Subtle vertical sheen gradient across faceplate (like studio top-down light)
+    # Subtle natural overhead studio gradient (brighter top/mid, softly shaded toward bottom like Screenshot_(394).png)
     yv = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
     xv = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :]
-    grad = 12.0 * np.cos((yv - 0.52) * math.pi) - 6.0 * (xv ** 2)
+    grad = 16.0 * (1.0 - yv * 1.35) - 5.0 * (xv ** 2)
 
-    base = 193.0 + grad + row_noise * 4.5 + fine_stretched * 0.28 + micro_stretched * 0.34
-    r = np.clip(base * 1.005, 0, 255).astype(np.uint8)
-    g = np.clip(base * 1.000, 0, 255).astype(np.uint8)
-    b = np.clip(base * 1.022, 0, 255).astype(np.uint8)
+    base = 198.0 + grad + row_noise * 4.8 + fine_stretched * 0.30 + micro_stretched * 0.36
+    # Warm natural nickel/champagne brushed aluminum tint matching Screenshot_(394).png
+    r = np.clip(base * 1.015, 0, 255).astype(np.uint8)
+    g = np.clip(base * 1.005, 0, 255).astype(np.uint8)
+    b = np.clip(base * 0.955, 0, 255).astype(np.uint8)
     rgb = np.stack([r, g, b], axis=2)
 
-    # Roughness map (0.28 - 0.42 range)
-    rough = np.clip(92.0 - row_noise * 6.0 - fine_stretched * 0.25, 62, 130).astype(np.uint8)
+    # Roughness map (0.34 - 0.48 range for smooth even metallic satin without blown-out center hotspot)
+    rough = np.clip(110.0 - row_noise * 6.0 - fine_stretched * 0.25, 82, 148).astype(np.uint8)
     return Image.fromarray(rgb, mode="RGB"), Image.fromarray(rough, mode="L")
 
 def generate_faceplate_textures():
@@ -171,26 +172,26 @@ def generate_faceplate_textures():
     alu_rgb, rough_l = make_brushed_aluminum(TW, TH)
     img = alu_rgb.convert("RGBA")
     rough = rough_l.copy()
-    metal = Image.new("L", (TW, TH), 228)  # High metallic on bare aluminum
+    metal = Image.new("L", (TW, TH), 196)  # Realistic satin brushed aluminum
 
     d = ImageDraw.Draw(img)
     dr = ImageDraw.Draw(rough)
     dm = ImageDraw.Draw(metal)
 
-    # Colors sampled directly from Screenshot_(391).png (rich deep black polycarbonate upper panel)
-    C_WHITE_BAR = (237, 238, 239, 255)
-    C_DARK_PANEL = (7, 7, 9, 255)
-    C_BOSS_RED   = (206, 36, 46, 255)
-    C_TICK_RED   = (210, 44, 52, 255)
-    C_WHITE_INK  = (244, 245, 247, 255)
-    C_DARK_INK   = (24, 25, 30, 255)
-    C_BANK_BOX   = (14, 14, 17, 255)
+    # Exact colors measured from Screenshot_(394).png
+    C_WHITE_BAR  = (244, 246, 245, 255)
+    C_DARK_PANEL = (12, 13, 14, 255)
+    C_BOSS_RED   = (164, 22, 44, 255)   # Deep rich BOSS burgundy-crimson
+    C_TICK_RED   = (178, 36, 52, 255)
+    C_WHITE_INK  = (232, 232, 226, 255)
+    C_DARK_INK   = (20, 20, 22, 255)
+    C_BANK_BOX   = (16, 16, 18, 255)
 
-    # 1. Top white header bar (y=0.045..0.087)
+    # 1. Top bright silver-white header bar (y=0.045..0.087)
     hx0, hy0, hx1, hy1 = px(0.062), py(0.045), px(0.931), py(0.087)
     d.rectangle([hx0, hy0, hx1, hy1], fill=C_WHITE_BAR)
-    dr.rectangle([hx0, hy0, hx1, hy1], fill=105)
-    dm.rectangle([hx0, hy0, hx1, hy1], fill=12)
+    dr.rectangle([hx0, hy0, hx1, hy1], fill=92)
+    dm.rectangle([hx0, hy0, hx1, hy1], fill=18)
 
     # BOSS logo (left)
     draw_boss_logo(d, px(0.112), py(0.052), py(0.025))
@@ -198,18 +199,17 @@ def generate_faceplate_textures():
     # Dr. Sample + SP-303 (right)
     f_dr = load_font(FONT_REG, py(0.0245))
     f_sp = load_font(FONT_BOLD, py(0.0255))
-    draw_centered_text(d, px(0.626), py(0.0665), "Dr. Sample", f_dr, (35, 36, 40, 255), tracking=1.5)
-    draw_centered_text(d, px(0.816), py(0.0665), "SP-303", f_sp, (24, 25, 28, 255), tracking=1.0)
+    draw_centered_text(d, px(0.626), py(0.0665), "Dr. Sample", f_dr, (30, 31, 34, 255), tracking=1.5)
+    draw_centered_text(d, px(0.816), py(0.0665), "SP-303", f_sp, (18, 19, 22, 255), tracking=1.0)
 
-    # 2. Upper Deep-Black Polycarbonate Control Panel (x=0.112..0.878, y=0.087..0.433)
-    # Semi-gloss smooth plastic roughness (58) catches subtle realistic plastic reflection in Cycles!
+    # 2. Upper Deep-Black Satin Polycarbonate Control Panel (x=0.112..0.878, y=0.087..0.433)
     px0, py0, px1, py1 = px(0.112), py(0.087), px(0.878), py(0.433)
     d.rectangle([px0, py0, px1, py1], fill=C_DARK_PANEL)
-    dr.rectangle([px0, py0, px1, py1], fill=58)
+    dr.rectangle([px0, py0, px1, py1], fill=72)
     dm.rectangle([px0, py0, px1, py1], fill=0)
 
     # Subtle vertical hairline divider between VOLUME and EFFECTS CONTROL
-    d.line([(px(0.300), py(0.095)), (px(0.300), py(0.254))], fill=(75, 76, 82, 255), width=2)
+    d.line([(px(0.300), py(0.095)), (px(0.300), py(0.254))], fill=(72, 74, 78, 255), width=2)
 
     # EFFECTS CONTROL red banner line + label
     ec_y = py(0.0965)
@@ -381,33 +381,38 @@ def generate_faceplate_textures():
     print("Saved faceplate_albedo/roughness/metallic.png")
 
 def generate_bezel_emboss():
-    """Generates embossed text height/albedo texture for the dark charcoal ABS plastic bezel."""
-    # Exact chassis UV maps [0..1] x [0..1]
-    img = Image.new("RGB", (TW, TH), (84, 80, 88))
+    """Generates embossed text height/albedo texture for the deep pebbled charcoal-black ABS chassis."""
+    # Deep matte charcoal-black ABS matching Screenshot_(394).png
+    img = Image.new("RGB", (TW, TH), (36, 36, 38))
     bump = Image.new("L", (TW, TH), 128)
     d = ImageDraw.Draw(img)
     db = ImageDraw.Draw(bump)
 
-    # Subtle molded ABS grain
+    # Fine pebbled molded ABS plastic grain
     rng = np.random.default_rng(808)
-    grain = rng.normal(0, 3.2, (TH, TW)).astype(np.float32)
+    grain = rng.normal(0, 4.2, (TH, TW)).astype(np.float32)
     arr = np.array(img, dtype=np.float32)
     arr = np.clip(arr + grain[:, :, None], 0, 255).astype(np.uint8)
     img = Image.fromarray(arr)
     d = ImageDraw.Draw(img)
 
+    # Subtle micro-pebble bump texture
+    bump_arr = np.clip(128.0 + grain * 4.5, 0, 255).astype(np.uint8)
+    bump = Image.fromarray(bump_arr, mode="L")
+    db = ImageDraw.Draw(bump)
+
     f_emb = load_font(FONT_BOLD, py(0.0102))
-    emb_col = (46, 44, 50)
+    emb_col = (20, 20, 22)
     # Top bezel embossed labels
     draw_centered_text(d, px(0.178), py(0.024), "IN — LINE — OUT", f_emb, emb_col)
     draw_centered_text(d, px(0.590), py(0.024), "MIDI IN", f_emb, emb_col)
     draw_centered_text(d, px(0.735), py(0.024), "POWER ON", f_emb, emb_col)
     draw_centered_text(d, px(0.858), py(0.024), "DC IN", f_emb, emb_col)
 
-    draw_centered_text(db, px(0.178), py(0.024), "IN — LINE — OUT", f_emb, 80)
-    draw_centered_text(db, px(0.590), py(0.024), "MIDI IN", f_emb, 80)
-    draw_centered_text(db, px(0.735), py(0.024), "POWER ON", f_emb, 80)
-    draw_centered_text(db, px(0.858), py(0.024), "DC IN", f_emb, 80)
+    draw_centered_text(db, px(0.178), py(0.024), "IN — LINE — OUT", f_emb, 68)
+    draw_centered_text(db, px(0.590), py(0.024), "MIDI IN", f_emb, 68)
+    draw_centered_text(db, px(0.735), py(0.024), "POWER ON", f_emb, 68)
+    draw_centered_text(db, px(0.858), py(0.024), "DC IN", f_emb, 68)
 
     # Bottom bezel embossed labels
     draw_centered_text(d, px(0.106), py(0.925), "PHONES", f_emb, emb_col)
@@ -418,17 +423,17 @@ def generate_bezel_emboss():
     draw_centered_text(d, px(0.728), py(0.925), "MIC LEVEL", f_emb, emb_col)
     draw_centered_text(d, px(0.858), py(0.925), "MIC", f_emb, emb_col)
 
-    draw_centered_text(db, px(0.106), py(0.925), "PHONES", f_emb, 80)
-    draw_centered_text(db, px(0.415), py(0.916), "MEMORY CARD", f_emb, 80)
-    draw_centered_text(db, px(0.728), py(0.925), "MIC LEVEL", f_emb, 80)
-    draw_centered_text(db, px(0.858), py(0.925), "MIC", f_emb, 80)
+    draw_centered_text(db, px(0.106), py(0.925), "PHONES", f_emb, 68)
+    draw_centered_text(db, px(0.415), py(0.916), "MEMORY CARD", f_emb, 68)
+    draw_centered_text(db, px(0.728), py(0.925), "MIC LEVEL", f_emb, 68)
+    draw_centered_text(db, px(0.858), py(0.925), "MIC", f_emb, 68)
 
     img.save(os.path.join(OUT_DIR, "bezel_albedo.png"))
-    bump.filter(ImageFilter.GaussianBlur(1.0)).save(os.path.join(OUT_DIR, "bezel_bump.png"))
+    bump.filter(ImageFilter.GaussianBlur(0.8)).save(os.path.join(OUT_DIR, "bezel_bump.png"))
     print("Saved bezel_albedo/bump.png")
 
 def generate_button_textures():
-    """Generates crisp printed cap textures for all 33 rubber buttons/pads."""
+    """Generates crisp printed cap textures for all 33 vintage olive-tan rubber buttons/pads matching Screenshot_(394).png."""
     cap_dir = os.path.join(OUT_DIR, "caps")
     os.makedirs(cap_dir, exist_ok=True)
 
@@ -436,17 +441,19 @@ def generate_button_textures():
         # Aspect-matched high-res cap image
         cw = 512
         ch = max(160, int(round(cw * (ctrl["h"] * CANVAS_H) / (ctrl["w"] * CANVAS_W))))
-        # Unlit milky ice-blue translucent silicone rubber
-        base_col = (182, 200, 219)
+        kind = ctrl["kind"]
+        lines = ctrl["lines"]
+        is_pad = kind in ("pad", "hold", "ext")
+
+        # Authentic vintage aged olive-tan / warm khaki silicone rubber measured from Screenshot_(394).png
+        base_col = (146, 126, 72) if is_pad else (136, 120, 74)
         img = Image.new("RGB", (cw, ch), base_col)
         # Alpha/ink mask (0 = rubber, 255 = dark silkscreen ink so LED emission doesn't wash out text!)
         ink_mask = Image.new("L", (cw, ch), 0)
         d = ImageDraw.Draw(img)
         dm = ImageDraw.Draw(ink_mask)
 
-        kind = ctrl["kind"]
-        lines = ctrl["lines"]
-        ink = (26, 28, 34)
+        ink = (22, 22, 24)
 
         if kind == "pad":
             # Large Eurostile-style numeral centered slightly upper-middle like real SP-303
@@ -457,15 +464,15 @@ def generate_button_textures():
             draw_centered_text(d, cw * 0.50, ch * 0.35, "HOLD", f, ink)
             draw_centered_text(dm, cw * 0.50, ch * 0.35, "HOLD", f, 255)
         elif kind == "ext":
-            # Iconic dark charcoal inner framed box with light translucent letters!
+            # Iconic dark charcoal inner framed box with warm olive-tan translucent letters matching Screenshot_(394).png!
             pad_m = int(cw * 0.085)
             pad_my = int(ch * 0.095)
-            d.rounded_rectangle([pad_m, pad_my, cw - pad_m, ch - pad_my], radius=int(cw * 0.04), fill=(48, 52, 60))
-            dm.rounded_rectangle([pad_m, pad_my, cw - pad_m, ch - pad_my], radius=int(cw * 0.04), fill=235)
+            d.rounded_rectangle([pad_m, pad_my, cw - pad_m, ch - pad_my], radius=int(cw * 0.04), fill=(34, 32, 28))
+            dm.rounded_rectangle([pad_m, pad_my, cw - pad_m, ch - pad_my], radius=int(cw * 0.04), fill=240)
             f1 = load_font(FONT_BOLD, ch * 0.24)
             f2 = load_font(FONT_BOLD, ch * 0.21)
-            draw_centered_text(d, cw * 0.50, ch * 0.36, "EXT", f1, (205, 220, 236))
-            draw_centered_text(d, cw * 0.50, ch * 0.65, "SOURCE", f2, (205, 220, 236))
+            draw_centered_text(d, cw * 0.50, ch * 0.36, "EXT", f1, (152, 134, 82))
+            draw_centered_text(d, cw * 0.50, ch * 0.65, "SOURCE", f2, (152, 134, 82))
             # Letters let backlight shine through!
             draw_centered_text(dm, cw * 0.50, ch * 0.36, "EXT", f1, 0)
             draw_centered_text(dm, cw * 0.50, ch * 0.65, "SOURCE", f2, 0)
@@ -475,7 +482,6 @@ def generate_button_textures():
             draw_centered_text(dm, cw * 0.50, ch * 0.50, lines[0], f, 255)
         else:
             if len(lines) == 1:
-                # Fit cleanly inside button
                 sz = ch * (0.44 if len(lines[0]) <= 5 else (0.37 if len(lines[0]) <= 7 else 0.32))
                 f = load_font(FONT_BOLD, sz)
                 draw_centered_text(d, cw * 0.50, ch * 0.50, lines[0], f, ink)

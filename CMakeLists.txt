@@ -22,6 +22,7 @@ if(WIN32)
     add_executable(MrRecko-MR303 WIN32
         src/platform/win32_main.cpp
         src/platform/asio_host.cpp
+        src/platform/settings_dialog.cpp
         src/platform/mr303.rc
     )
     target_link_libraries(MrRecko-MR303 PRIVATE

@@ -503,7 +503,9 @@ std::vector<AsioDriverDesc> AsioHost::enumerateDrivers() {
     return list;
 }
 
-bool AsioHost::openAndStart(const std::string& clsidStr, void* hwnd, double sampleRate,
+bool AsioHost::openAndStart(const std::string& clsidStr, void* hwnd,
+                            double sampleRate, int requestedBufSize,
+                            int outFirstCh, int inFirstCh, bool enableInputs,
                             AsioProcessCallback cb, std::string& errOut,
                             AsioResetCallback onReset) {
     stopAndClose();
@@ -561,16 +563,54 @@ bool AsioHost::openAndStart(const std::string& clsidStr, void* hwnd, double samp
         return false;
     }
 
+    // Query device capabilities (channel names, supported sample rates, buffer sizes)
+    AsioDeviceCaps devCaps{};
+    devCaps.totalInputs = static_cast<int>(std::clamp<long>(totIn, 0, 64));
+    devCaps.totalOutputs = static_cast<int>(std::clamp<long>(totOut, 0, 64));
+
     double actualRate = sampleRate;
     safeCallDriver([&] {
+        constexpr double kStdRates[] = {44100.0, 48000.0, 88200.0, 96000.0, 176400.0, 192000.0};
+        for (double r : kStdRates) {
+            if (drv->lpVtbl->canSampleRate(drv, r) == ASE_OK) {
+                devCaps.supportedRates.push_back(r);
+            }
+        }
         if (drv->lpVtbl->canSampleRate(drv, sampleRate) == ASE_OK) {
             drv->lpVtbl->setSampleRate(drv, sampleRate);
         }
         double sr = 0.0;
         if (drv->lpVtbl->getSampleRate(drv, &sr) == ASE_OK && sr >= 8000.0 && sr <= 384000.0) {
             actualRate = sr;
+            if (std::find(devCaps.supportedRates.begin(), devCaps.supportedRates.end(), sr) == devCaps.supportedRates.end()) {
+                devCaps.supportedRates.push_back(sr);
+                std::sort(devCaps.supportedRates.begin(), devCaps.supportedRates.end());
+            }
+        }
+        for (int i = 0; i < devCaps.totalOutputs; ++i) {
+            ASIOChannelInfo ci{};
+            ci.channel = i;
+            ci.isInput = 0;
+            if (drv->lpVtbl->getChannelInfo(drv, &ci) == ASE_OK && ci.name[0]) {
+                devCaps.outputNames.emplace_back(ci.name);
+            } else {
+                devCaps.outputNames.emplace_back("Out " + std::to_string(i + 1));
+            }
+        }
+        for (int i = 0; i < devCaps.totalInputs; ++i) {
+            ASIOChannelInfo ci{};
+            ci.channel = i;
+            ci.isInput = 1;
+            if (drv->lpVtbl->getChannelInfo(drv, &ci) == ASE_OK && ci.name[0]) {
+                devCaps.inputNames.emplace_back(ci.name);
+            } else {
+                devCaps.inputNames.emplace_back("In " + std::to_string(i + 1));
+            }
         }
     });
+    if (devCaps.supportedRates.empty()) {
+        devCaps.supportedRates.push_back(actualRate);
+    }
 
     long minSz = 64, maxSz = 4096, prefSz = 256, gran = 0;
     ASIOError bsErr = -1;
@@ -578,17 +618,62 @@ bool AsioHost::openAndStart(const std::string& clsidStr, void* hwnd, double samp
         bsErr = drv->lpVtbl->getBufferSize(drv, &minSz, &maxSz, &prefSz, &gran);
     });
     if (bsErr != ASE_OK || minSz <= 0 || maxSz < minSz) {
-        minSz = 64; maxSz = 4096; prefSz = 256;
+        minSz = 64; maxSz = 4096; prefSz = 256; gran = 0;
     }
-    long chosenSz = (prefSz >= minSz && prefSz <= maxSz) ? prefSz : std::clamp<long>(256, minSz, maxSz);
+    devCaps.minBufSize = static_cast<int>(minSz);
+    devCaps.maxBufSize = static_cast<int>(maxSz);
+    devCaps.prefBufSize = static_cast<int>(prefSz);
+    devCaps.granularity = static_cast<int>(gran);
+
+    // Build list of valid buffer sizes for the UI dropdown
+    auto addBufCandidate = [&](int s) {
+        if (s < minSz || s > maxSz) return;
+        if (gran > 0 && ((s - minSz) % gran) != 0) return;
+        if (std::find(devCaps.supportedBufSizes.begin(), devCaps.supportedBufSizes.end(), s) == devCaps.supportedBufSizes.end()) {
+            devCaps.supportedBufSizes.push_back(s);
+        }
+    };
+    if (minSz == maxSz) {
+        devCaps.supportedBufSizes.push_back(static_cast<int>(minSz));
+    } else {
+        for (int s : {32, 48, 64, 96, 128, 160, 192, 256, 384, 512, 768, 1024, 1536, 2048, 4096}) {
+            addBufCandidate(s);
+        }
+        addBufCandidate(static_cast<int>(prefSz));
+        addBufCandidate(static_cast<int>(minSz));
+        addBufCandidate(static_cast<int>(maxSz));
+        std::sort(devCaps.supportedBufSizes.begin(), devCaps.supportedBufSizes.end());
+    }
+
+    long chosenSz = prefSz;
+    if (requestedBufSize > 0 && requestedBufSize >= minSz && requestedBufSize <= maxSz) {
+        if (gran == -1) {
+            // Power of 2 required
+            long p = 1;
+            while (p < requestedBufSize && p * 2 <= maxSz) p <<= 1;
+            chosenSz = std::clamp<long>(p, minSz, maxSz);
+        } else if (gran > 0) {
+            long steps = (requestedBufSize - minSz) / gran;
+            chosenSz = std::clamp<long>(minSz + steps * gran, minSz, maxSz);
+        } else {
+            chosenSz = (minSz == maxSz) ? minSz : requestedBufSize;
+        }
+    } else if (chosenSz < minSz || chosenSz > maxSz) {
+        chosenSz = std::clamp<long>(256, minSz, maxSz);
+    }
     if (chosenSz <= 0) chosenSz = 256;
     if (chosenSz > 16384) chosenSz = 16384;
     const int bufSz = static_cast<int>(chosenSz);
 
-    const int maxOut = static_cast<int>(std::min<long>(totOut, 2));
-    const int maxIn  = static_cast<int>(std::min<long>(totIn, 2));
+    // Clamp selected output/input stereo pair indices
+    outFirstCh = std::clamp(outFirstCh, 0, std::max(0, devCaps.totalOutputs - 1));
+    int maxOut = std::min(2, devCaps.totalOutputs - outFirstCh);
+    if (maxOut < 1) { outFirstCh = 0; maxOut = std::min(2, devCaps.totalOutputs); }
 
-    // Try duplex first (if driver has inputs), then automatically fall back to output-only!
+    inFirstCh = std::clamp(inFirstCh, 0, std::max(0, devCaps.totalInputs - 1));
+    int maxIn = (enableInputs && devCaps.totalInputs > 0) ? std::min(2, devCaps.totalInputs - inFirstCh) : 0;
+
+    // Try duplex first (if enabled & driver has inputs), then automatically fall back to output-only!
     int attempts[2][2] = {
         { maxIn, maxOut },
         { 0,     maxOut }
@@ -623,13 +708,13 @@ bool AsioHost::openAndStart(const std::string& clsidStr, void* hwnd, double samp
 
         for (int i = 0; i < useIn; ++i) {
             impl_->bufInfos[i].isInput = 1;
-            impl_->bufInfos[i].channelNum = i;
+            impl_->bufInfos[i].channelNum = inFirstCh + i;
             impl_->bufInfos[i].buffers[0] = nullptr;
             impl_->bufInfos[i].buffers[1] = nullptr;
         }
         for (int o = 0; o < useOut; ++o) {
             impl_->bufInfos[useIn + o].isInput = 0;
-            impl_->bufInfos[useIn + o].channelNum = o;
+            impl_->bufInfos[useIn + o].channelNum = outFirstCh + o;
             impl_->bufInfos[useIn + o].buffers[0] = nullptr;
             impl_->bufInfos[useIn + o].buffers[1] = nullptr;
         }
@@ -690,7 +775,10 @@ bool AsioHost::openAndStart(const std::string& clsidStr, void* hwnd, double samp
     bufferSize_ = bufSz;
     activeInputs_ = finalIn;
     activeOutputs_ = finalOut;
+    activeOutFirstCh_ = outFirstCh;
+    activeInFirstCh_ = inFirstCh;
     activeSampleRate_ = actualRate;
+    caps_ = std::move(devCaps);
     return true;
 }
 
@@ -740,7 +828,10 @@ void AsioHost::stopAndClose() {
     bufferSize_ = 0;
     activeInputs_ = 0;
     activeOutputs_ = 0;
+    activeOutFirstCh_ = 0;
+    activeInFirstCh_ = 0;
     activeSampleRate_ = 44100.0;
+    caps_ = {};
 }
 
 void AsioHost::openControlPanel() {

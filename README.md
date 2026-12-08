@@ -38,18 +38,15 @@
   - Snimanje u petlji (Loop Recording & Overdubbing) s 1-taktnim odbrojavanjem (`-4, -3, -2, -1`) i metronomom, Quantize (`oFF`, `4`, `8`, `8-3`, `16`), brisanje grešaka u stvarnom vremenu (`DEL` → `ErS`).
 - **Tvornička Banka A + Demo Pattern A1**:
   - Odmah pri prvom pokretanju Banka A (Padovi 1–8) sadrži 8 spremnih boom-bap/groove samplova, a Pattern Banka A Pad 1 sadrži gotov demo ritam (92 BPM) — pritisni `PATTERN SELECT` → `Pad 1`!
-- **Jedinstveni `File` padajući izbornik (sve postavke na jednom mjestu)**:
-  - Sve postavke nalaze se u čistom `File` izborniku: **Interface & Display (Sučelje)** (`F11` Fullscreen, veličina prozora 70%/86%/96%/100%, Power), **Audio & ASIO Drivers**, **MIDI Controllers & Settings**, **SmartMedia Card**, učitavanje/izvoz samplova, snimanje Master izlaza u WAV i Help/About. (U Fullscreen načinu desni klik na tamnu pozadinu otvara `File` izbornik!)
-- **ASIO 2.x, WASAPI & Snimanje zvuka s računala (PC System Audio)**:
-  - Stabilna, crash-safe podrška za **sve instalirane 64-bitne ASIO drivere** (ASIO4ALL, Focusrite, Steinberg, FL Studio ASIO, Realtek, PreSonus, Behringer, RME, UAD, itd.) + izravno otvaranje **ASIO Control Panela** iz izbornika `File → Audio & ASIO Drivers`.
-  - **Snimanje zvuka s računala (`WASAPI Loopback`)**: odaberi `File → Audio & ASIO Drivers → Sampling Input: PC System Audio (WASAPI Loopback)` i sampliraj izravno s YouTubea, Spotifyja, browsera ili DAW-a na bilo koji SP-303 pad putem `[REC]` (uključujući Auto-Sampling i efekte!).
+- **Tamni `File | View | Help` gornji izbornik i prozor `Audio / MIDI Settings` (`Ctrl+,`)**:
+  - Čisti tamni gornji izbornik (`File`, `View`, `Help`) i zasebni tamni **`Audio / MIDI Settings`** prozor u profesionalnom DAW stilu:
+    - `Audio device type` (`Windows Audio (WASAPI)` ili `ASIO`) i `Device` (svi instalirani 64-bit ASIO driveri: ASIO4ALL, UMC ASIO, Akai MPC ASIO, Focusrite, Steinberg, Realtek, itd. + `<< none >>`) uz **`Test`** gumb (440 Hz test ton).
+    - `Active output channels` i `Active input channels` s odabirom stereo parova (`Out 1 + 2`, `Out 3 + 4`, `In 1 + 2`, `In 3 + 4`) te opcijom **`PC System Audio (WASAPI Loopback)`** za snimanje zvuka s računala (YouTube, Spotify, browser, DAW) izravno na bilo koji pad!
+    - `Sample rate`, `Audio buffer size` (uz prikaz latencije u ms), **`Control Panel`** (izravno otvara nativni ASIO Control Panel) i **`Reset Device`**.
+    - `Active MIDI inputs` popis svih spojenih MIDI kontrolera s pojedinačnim kvačicama, plus `MIDI Controller Preset` (Akai MPD/MPC/MPK, Roland SP-404, Novation, NI Maschine, Arturia, Korg, SP-303, Universal Omni), `MIDI Channel`, `MIDI Sync` i **`MIDI Learn`**.
   - **Snimanje Master izlaza u WAV (`Ctrl+R`)**: `File → Record Master Output to WAV...` snima cijeli tvoj beat/jam u stereo 16-bit 44.1 kHz `.WAV`.
-- **Podrška za sve MIDI kontrolere + MIDI Learn**:
-  - Zadano otvara **SVE spojene MIDI kontrolere istovremeno** (`All Connected MIDI Controllers`).
-  - Ugrađeni profili za **Akai MPD / MPC / MPK**, **Roland SP-404 / MKII / TR**, **Novation Launchpad / Launchkey**, **NI Maschine / Komplete**, **Arturia BeatStep / MiniLab / KeyLab**, **Korg nanoPAD / padKONTROL**, **BOSS SP-303 Standard & Rhythm Module**, te **Universal Omni**.
-  - **Interaktivni MIDI Learn**: desni klik na bilo koji potenciometar ili pad (`MIDI Learn...`) ili `File → MIDI Controllers & Settings → MIDI Learn` pa pomakni bilo koju tipku/fader/potenciometar na svom kontroleru — mapiranja se automatski spremaju!
 - **Puni zaslon bez izobličenja (`F11`)**:
-  - Visoka nativna rezolucija (`1000 × 1440`) uz automatsko očuvanje 1:1 omjera stranica u maksimiziranom prozoru i `F11` punom zaslonu.
+  - Visoka nativna rezolucija (`1000 × 1440`) s autentičnim vintage maslinasto-bež gumenim padovima/tipkama i crnim 3D BOSS potenciometrima, uz očuvanje 1:1 omjera stranica u svim veličinama prozora (`View`) i `F11` punom zaslonu.
 - **Virtualna 64 MB SmartMedia kartica**:
   - Banke C/D, 7 Backup slotova (`CANCEL + BANK C/D` za Save `S.SV`/`P.SV`, `CANCEL + BANK A/B` za Load `S.Ld`/`P.Ld`), Format (`CANCEL + REMAIN`), Write-Protect (`Prt`), te uvoz `SMPL0001.WAV`–`SMPL0008.WAV`/`.AIF` iz mape `smartmedia/`.
   - Drag & Drop `.wav` / `.aif` / `.mp3` / `.flac` datoteka izravno na bilo koji pad + izvoz pada u `.WAV` (cijeli ili odrezani Start/End)!
