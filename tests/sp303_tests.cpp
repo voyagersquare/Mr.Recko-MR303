@@ -148,7 +148,8 @@ int main() {
           "Resampled Bank B Pad 2 captured Pad A1 through Vinyl Sim");
 
     // Verify WAV export & re-import round-trip
-    std::string tmpWav = "/tmp/mr303_test_roundtrip.wav";
+    fs::path tmpDir = fs::temp_directory_path();
+    std::string tmpWav = (tmpDir / "mr303_test_roundtrip.wav").string();
     check(sp.exportPadToWav(0, 0, tmpWav, false), "Export Pad A1 to 16-bit WAV");
     check(sp.loadAudioToPad(2, 0, tmpWav), "Import WAV into SmartMedia Card Bank C Pad 1");
     check(sp.sampleSlot(16).hasData, "Card Bank C Pad 1 has loaded audio data");
@@ -189,13 +190,13 @@ int main() {
 
     std::array<bool, ui::kControlCount> nonePressed{};
     renderer.renderFrame(uiSp.getUiSnapshot(), nonePressed);
-    check(renderer.saveFramePng("/tmp/mr303_cpp_rendered_ui.png"), "C++ SP303Renderer exports live UI PNG");
+    check(renderer.saveFramePng((tmpDir / "mr303_cpp_rendered_ui.png").string()), "C++ SP303Renderer exports live UI PNG");
 
     // Also render Boot "303" screen!
     uiSp.powerOff();
     uiSp.powerOn(false);
     renderer.renderFrame(uiSp.getUiSnapshot(), nonePressed);
-    check(renderer.saveFramePng("/tmp/mr303_cpp_boot_303.png"), "C++ SP303Renderer exports boot '303' PNG");
+    check(renderer.saveFramePng((tmpDir / "mr303_cpp_boot_303.png").string()), "C++ SP303Renderer exports boot '303' PNG");
 
     std::cout << "\nALL MR.RECKO MR-303 DSP, HARDWARE STATE & UI TESTS PASSED!\n";
     return 0;
