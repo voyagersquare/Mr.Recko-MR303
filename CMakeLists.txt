@@ -5,6 +5,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(MR303_CORE_SOURCES
+    third_party/shine_mp3.c
     src/core/third_party_impl.cpp
     src/core/audio_io.cpp
     src/core/midi_mapper.cpp
@@ -23,6 +24,7 @@ if(WIN32)
         src/platform/win32_main.cpp
         src/platform/asio_host.cpp
         src/platform/settings_dialog.cpp
+        src/platform/song_arranger_window.cpp
         src/platform/mr303.rc
     )
     target_link_libraries(MrRecko-MR303 PRIVATE

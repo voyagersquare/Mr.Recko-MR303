@@ -1,5 +1,9 @@
 #include "core/sp303_machine.h"
 #include "core/audio_io.h"
+#include "core/wav_recorder.h"
+extern "C" {
+#include "shine_mp3.h"
+}
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -81,6 +85,7 @@ int bankControlToIdx(int ctrlId) {
 } // namespace
 
 SP303Machine::SP303Machine() {
+    songSteps_.fill(-1);
     initDefaultFxKnobs();
     populateFactoryBankA(samples_, patterns_);
     // Default current pad = A1, FX assigned to A1 for instant tactile fun
@@ -113,6 +118,8 @@ void SP303Machine::powerOn(bool skipBootDelay) {
     poweredOn_ = true;
     patternPlaying_ = false;
     playingPatternIdx_ = -1;
+    songPlaying_ = false;
+    songCurrentStep_ = -1;
     patternSelectMode_ = false;
     activeSampleBank_ = 0;
     activePatternBank_ = 0;
@@ -609,9 +616,11 @@ void SP303Machine::onButtonDown(int controlId) {
     // Global CANCEL combinations (checked first!)
     if (controlId == ui::BTN_CANCEL) {
         if (mode_ == MachineMode::Normal) {
-            if (patternPlaying_) {
+            if (patternPlaying_ || songPlaying_) {
                 patternPlaying_ = false;
                 playingPatternIdx_ = -1;
+                songPlaying_ = false;
+                songCurrentStep_ = -1;
             }
             markWaitingEnd_ = false;
             return;
@@ -1830,14 +1839,14 @@ void SP303Machine::advanceSequencer(int numFrames) {
         return;
     }
 
-    // Pattern Playback OR Pattern Active Loop Recording!
+    // Pattern Playback, Song Arranger Playback, OR Pattern Active Loop Recording!
     bool isRec = (mode_ == MachineMode::PatternRecActive);
+    bool isSong = (!isRec && songPlaying_);
     int activePtnIdx = isRec ? recPatternIdx_ : (patternPlaying_ ? playingPatternIdx_ : -1);
     if (activePtnIdx < 0 || activePtnIdx >= kTotalPads) return;
 
-    PatternSlot& ptn = patterns_[activePtnIdx];
-    int totalTicks = ptn.totalTicks();
-    if (totalTicks <= 0) return;
+    PatternSlot* ptn = &patterns_[activePtnIdx];
+    int totalTicks = std::max(1, ptn->totalTicks());
 
     double ticksPerSec = beatsPerSec * static_cast<double>(kPPQN);
     double nextTickPos = seqTickPos_ + dtSec * ticksPerSec;
@@ -1846,7 +1855,32 @@ void SP303Machine::advanceSequencer(int numFrames) {
     int t1 = static_cast<int>(std::floor(nextTickPos));
 
     for (int t = t0; t <= t1; ++t) {
-        int wrapped = t % totalTicks;
+        if (isSong && t >= totalTicks) {
+            // Advance seamlessly to next filled step in the 256-step Song Arranger!
+            int nextStep = findNextSongStep(songCurrentStep_ + 1);
+            if (nextStep < 0 && songLoop_) {
+                nextStep = findNextSongStep(0);
+            }
+            if (nextStep < 0) {
+                songPlaying_ = false;
+                patternPlaying_ = false;
+                playingPatternIdx_ = -1;
+                songCurrentStep_ = -1;
+                seqTickPos_ = 0.0;
+                seqLastTickInt_ = -1;
+                return;
+            }
+            songCurrentStep_ = nextStep;
+            playingPatternIdx_ = songSteps_[nextStep];
+            activePtnIdx = playingPatternIdx_;
+            ptn = &patterns_[activePtnIdx];
+            nextTickPos -= static_cast<double>(totalTicks);
+            t -= totalTicks;
+            t1 -= totalTicks;
+            totalTicks = std::max(1, ptn->totalTicks());
+        }
+
+        int wrapped = ((t % totalTicks) + totalTicks) % totalTicks;
         // Metronome click on every quarter note during recording
         if (isRec && (wrapped % kPPQN == 0)) {
             fireMetronomeClick((wrapped % (4 * kPPQN)) == 0);
@@ -1856,18 +1890,18 @@ void SP303Machine::advanceSequencer(int numFrames) {
             for (int lp = 0; lp < 8; ++lp) {
                 if (btnHeld_[localPadToControl(lp)]) {
                     uint8_t erasePad = static_cast<uint8_t>(activeSampleBank_ * 8 + lp);
-                    ptn.events.erase(
-                        std::remove_if(ptn.events.begin(), ptn.events.end(),
+                    ptn->events.erase(
+                        std::remove_if(ptn->events.begin(), ptn->events.end(),
                             [&](const PatternEvent& ev) {
                                 int diff = std::abs(ev.tick - wrapped);
                                 return ev.padIndex == erasePad && (diff <= 12 || diff >= totalTicks - 12);
                             }),
-                        ptn.events.end());
+                        ptn->events.end());
                 }
             }
         }
         // Trigger recorded events at this tick
-        for (const auto& ev : ptn.events) {
+        for (const auto& ev : ptn->events) {
             if (ev.tick == wrapped && ev.padIndex < kTotalPads) {
                 if (ev.isNoteOn) {
                     if (samples_[ev.padIndex].hasData) {
@@ -1882,8 +1916,9 @@ void SP303Machine::advanceSequencer(int numFrames) {
         }
     }
 
-    seqLastTickInt_ = t1 % totalTicks;
+    seqLastTickInt_ = ((t1 % totalTicks) + totalTicks) % totalTicks;
     seqTickPos_ = std::fmod(nextTickPos, static_cast<double>(totalTicks));
+    if (seqTickPos_ < 0.0) seqTickPos_ += static_cast<double>(totalTicks);
 }
 
 // ---- Main 44.1 kHz Stereo Duplex Audio Callback ----
@@ -2157,6 +2192,16 @@ bool SP303Machine::saveStateToDir(const std::string& dirPath) {
         f.write(reinterpret_cast<const char*>(&nE), 4);
         if (nE) f.write(reinterpret_cast<const char*>(p.events.data()), nE * sizeof(PatternEvent));
     }
+    // Also persist 256-step Song Arranger cleanly
+    {
+        std::ofstream sf(fs::path(dirPath) / "mr303_song.dat", std::ios::binary);
+        if (sf) {
+            const uint32_t smagic = 0x534F4E47u; // "SONG"
+            sf.write(reinterpret_cast<const char*>(&smagic), 4);
+            sf.write(reinterpret_cast<const char*>(&songLoop_), sizeof(bool));
+            sf.write(reinterpret_cast<const char*>(songSteps_.data()), kSongMaxSteps);
+        }
+    }
     return f.good();
 }
 
@@ -2208,7 +2253,336 @@ bool SP303Machine::loadStateFromDir(const std::string& dirPath) {
         p.events.resize(nE);
         if (nE) f.read(reinterpret_cast<char*>(p.events.data()), nE * sizeof(PatternEvent));
     }
+    // Load 256-step Song Arranger if present
+    {
+        std::ifstream sf(fs::path(dirPath) / "mr303_song.dat", std::ios::binary);
+        if (sf) {
+            uint32_t smagic = 0;
+            sf.read(reinterpret_cast<char*>(&smagic), 4);
+            if (smagic == 0x534F4E47u) {
+                sf.read(reinterpret_cast<char*>(&songLoop_), sizeof(bool));
+                sf.read(reinterpret_cast<char*>(songSteps_.data()), kSongMaxSteps);
+                for (auto& v : songSteps_) {
+                    if (v < -1 || v >= kTotalPads) v = -1;
+                }
+            }
+        }
+    }
     return f.good();
+}
+
+// ---- 256-Step Song Arranger (Playback + Offline WAV & 320 kbps MP3 Export) ----
+int SP303Machine::findNextSongStep(int startFrom) const {
+    if (startFrom < 0) startFrom = 0;
+    for (int i = startFrom; i < kSongMaxSteps; ++i) {
+        int p = songSteps_[i];
+        if (p >= 0 && p < kTotalPads) return i;
+    }
+    return -1;
+}
+
+void SP303Machine::setSongStep(int step0to255, int pattern0to31) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (step0to255 < 0 || step0to255 >= kSongMaxSteps) return;
+    if (pattern0to31 < 0 || pattern0to31 >= kTotalPads) {
+        songSteps_[step0to255] = -1;
+        if (songPlaying_ && songCurrentStep_ == step0to255 && findNextSongStep(0) < 0) {
+            songPlaying_ = false;
+            patternPlaying_ = false;
+            playingPatternIdx_ = -1;
+            songCurrentStep_ = -1;
+        }
+    } else {
+        songSteps_[step0to255] = static_cast<int8_t>(pattern0to31);
+    }
+}
+
+void SP303Machine::clearSongSteps() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    songSteps_.fill(-1);
+    if (songPlaying_) {
+        songPlaying_ = false;
+        patternPlaying_ = false;
+        playingPatternIdx_ = -1;
+        songCurrentStep_ = -1;
+        voices_.stopAll();
+    }
+}
+
+void SP303Machine::setSongLoop(bool loop) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    songLoop_ = loop;
+}
+
+void SP303Machine::startSongPlay(int startStep) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!poweredOn_) return;
+    int first = findNextSongStep(std::clamp(startStep, 0, kSongMaxSteps - 1));
+    if (first < 0) first = findNextSongStep(0);
+    if (first < 0) return;
+
+    songPlaying_ = true;
+    songCurrentStep_ = first;
+    playingPatternIdx_ = songSteps_[first];
+    patternPlaying_ = true;
+    seqTickPos_ = 0.0;
+    seqLastTickInt_ = -1;
+    mode_ = MachineMode::Normal;
+}
+
+void SP303Machine::stopSongPlay() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (songPlaying_) {
+        songPlaying_ = false;
+        songCurrentStep_ = -1;
+        patternPlaying_ = false;
+        playingPatternIdx_ = -1;
+        voices_.stopAll();
+    }
+}
+
+void SP303Machine::toggleSongPlayStop() {
+    bool isPlaying = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        isPlaying = songPlaying_;
+    }
+    if (isPlaying) stopSongPlay();
+    else startSongPlay(0);
+}
+
+SP303Machine::SongSnapshot SP303Machine::getSongSnapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    SongSnapshot snap{};
+    snap.steps = songSteps_;
+    snap.playing = songPlaying_;
+    snap.loop = songLoop_;
+    snap.currentStep = songCurrentStep_;
+    snap.bpm = std::clamp(patternBpm_, 40.0f, 200.0f);
+
+    double totalSec = 0.0;
+    int filled = 0;
+    const double secPerBar = (60.0 / static_cast<double>(snap.bpm)) * 4.0;
+    for (int i = 0; i < kTotalPads; ++i) {
+        snap.patternHasData[i] = patterns_[i].hasData;
+        snap.patternMeasures[i] = std::max(1, patterns_[i].lengthMeasures);
+    }
+    for (int i = 0; i < kSongMaxSteps; ++i) {
+        int p = songSteps_[i];
+        if (p >= 0 && p < kTotalPads) {
+            ++filled;
+            totalSec += secPerBar * static_cast<double>(std::max(1, patterns_[p].lengthMeasures));
+        }
+    }
+    snap.filledSteps = filled;
+    snap.totalDurationSec = totalSec;
+    return snap;
+}
+
+bool SP303Machine::renderSongOffline(std::vector<float>& outStereoInterleaved, std::string& errOut) {
+    outStereoInterleaved.clear();
+    errOut.clear();
+
+    // Snapshot all samples, patterns, song arrangement, FX, and master volume cleanly under lock
+    std::array<SampleSlot, kTotalPads> snapSamples;
+    std::array<PatternSlot, kTotalPads> snapPatterns;
+    std::array<int8_t, kSongMaxSteps> snapSteps{};
+    float bpm = 92.0f;
+    EffectType eff = EffectType::None;
+    bool fxAll = false;
+    float k1 = 0.5f, k2 = 0.5f, k3 = 0.5f, masterVol = 0.85f;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        snapSamples = samples_;
+        snapPatterns = patterns_;
+        snapSteps = songSteps_;
+        bpm = std::clamp(patternBpm_, 40.0f, 200.0f);
+        eff = activeEffect_;
+        fxAll = fxAllPads_;
+        k1 = knobs_[ui::KNOB_CTRL1];
+        k2 = knobs_[ui::KNOB_CTRL2];
+        k3 = knobs_[ui::KNOB_CTRL3];
+        masterVol = knobs_[ui::KNOB_VOLUME];
+    }
+
+    // Collect sequence of filled pattern steps
+    std::vector<int> stepPatterns;
+    for (int i = 0; i < kSongMaxSteps; ++i) {
+        if (snapSteps[i] >= 0 && snapSteps[i] < kTotalPads) {
+            stepPatterns.push_back(snapSteps[i]);
+        }
+    }
+    if (stepPatterns.empty()) {
+        errOut = "Song Arranger is empty — add at least one pattern step (P1, P2, ...) before exporting.";
+        return false;
+    }
+
+    // Compute exact sample count + 1.5 second natural FX/reverb tail
+    const double beatsPerSec = static_cast<double>(bpm) / 60.0;
+    const double ticksPerSec = beatsPerSec * static_cast<double>(kPPQN);
+    const double samplesPerTick = static_cast<double>(kSampleRate) / ticksPerSec;
+
+    double totalTicksSong = 0.0;
+    for (int pIdx : stepPatterns) {
+        totalTicksSong += static_cast<double>(std::max(1, snapPatterns[pIdx].totalTicks()));
+    }
+    const size_t tailFrames = static_cast<size_t>(kSampleRate * 1.5);
+    const size_t estFrames = static_cast<size_t>(std::ceil(totalTicksSong * samplesPerTick)) + tailFrames + 256;
+    if (estFrames > static_cast<size_t>(kSampleRate) * 60 * 30) { // 30-minute safety cap
+        errOut = "Song length exceeds 30 minute export limit.";
+        return false;
+    }
+    outStereoInterleaved.reserve(estFrames * 2);
+
+    // Offline DSP engine matching the live SP-303 identically!
+    dsp::VoiceEngine offVoices;
+    dsp::SP303EffectsProcessor offFx;
+    offFx.setEffect(eff);
+    offFx.setKnobs(k1, k2, k3);
+    offFx.setSyncBpm(bpm);
+    const bool fxActive = (eff != EffectType::None);
+    const float volGain = std::pow(std::clamp(masterVol, 0.0f, 1.0f), 1.6f) * 1.15f;
+
+    auto renderOneSample = [&]() {
+        float dryL = 0.f, dryR = 0.f, fxL = 0.f, fxR = 0.f;
+        offVoices.renderFrame(snapSamples, fxActive, fxAll, bpm, dryL, dryR, fxL, fxR);
+        if (fxActive) offFx.process(fxL, fxR);
+        float sumL = dryL + fxL;
+        float sumR = dryR + fxR;
+        outStereoInterleaved.push_back(std::tanh(sumL * 0.92f) * volGain);
+        outStereoInterleaved.push_back(std::tanh(sumR * 0.92f) * volGain);
+    };
+
+    double fracSamples = 0.0;
+    for (int pIdx : stepPatterns) {
+        const PatternSlot& ptn = snapPatterns[pIdx];
+        const int totalTicks = std::max(1, ptn.totalTicks());
+        for (int tick = 0; tick < totalTicks; ++tick) {
+            // Fire all recorded events on this exact 96-PPQN tick
+            for (const auto& ev : ptn.events) {
+                if (ev.tick == tick && ev.padIndex < kTotalPads) {
+                    if (ev.isNoteOn) {
+                        if (snapSamples[ev.padIndex].hasData) {
+                            offVoices.triggerPad(ev.padIndex, snapSamples[ev.padIndex],
+                                                 static_cast<float>(ev.velocity) / 127.0f,
+                                                 false, false);
+                        }
+                    } else {
+                        offVoices.releasePad(ev.padIndex, snapSamples[ev.padIndex]);
+                    }
+                }
+            }
+            fracSamples += samplesPerTick;
+            int nSamp = static_cast<int>(std::floor(fracSamples));
+            fracSamples -= static_cast<double>(nSamp);
+            for (int s = 0; s < nSamp; ++s) {
+                renderOneSample();
+            }
+        }
+    }
+
+    // Render natural 1.5s tail (reverb / tape echo / drum decay) with smooth 20ms end fade-out
+    for (size_t s = 0; s < tailFrames; ++s) {
+        renderOneSample();
+        if (s > tailFrames - 882) {
+            float fade = static_cast<float>(tailFrames - s) / 882.0f;
+            size_t idx = outStereoInterleaved.size() - 2;
+            outStereoInterleaved[idx]     *= fade;
+            outStereoInterleaved[idx + 1] *= fade;
+        }
+    }
+
+    return !outStereoInterleaved.empty();
+}
+
+bool SP303Machine::exportSongToWav(const std::string& filePath, std::string& errOut) {
+    std::vector<float> pcm;
+    if (!renderSongOffline(pcm, errOut)) return false;
+
+    WavStreamRecorder rec;
+    if (!rec.start(filePath, kSampleRate)) {
+        errOut = "Could not create output WAV file: " + filePath;
+        return false;
+    }
+    const size_t totalFrames = pcm.size() / 2;
+    size_t offset = 0;
+    while (offset < totalFrames) {
+        int chunk = static_cast<int>(std::min<size_t>(4096, totalFrames - offset));
+        rec.writeFrames(pcm.data() + offset * 2, chunk);
+        offset += static_cast<size_t>(chunk);
+    }
+    rec.stop();
+    return true;
+}
+
+bool SP303Machine::exportSongToMp3(const std::string& filePath, int bitrateKbps, std::string& errOut) {
+    std::vector<float> pcm;
+    if (!renderSongOffline(pcm, errOut)) return false;
+
+    shine_config_t cfg{};
+    shine_set_config_mpeg_defaults(&cfg.mpeg);
+    cfg.wave.channels = PCM_STEREO;
+    cfg.wave.samplerate = kSampleRate;
+    cfg.mpeg.mode = STEREO;
+    cfg.mpeg.bitr = (bitrateKbps == 128 || bitrateKbps == 192 || bitrateKbps == 256 || bitrateKbps == 320)
+                        ? bitrateKbps : 320;
+
+    if (shine_check_config(cfg.wave.samplerate, cfg.mpeg.bitr) < 0) {
+        errOut = "Unsupported MP3 encoder sample rate/bitrate configuration.";
+        return false;
+    }
+
+    shine_t enc = shine_initialise(&cfg);
+    if (!enc) {
+        errOut = "Failed to initialize embedded MP3 encoder.";
+        return false;
+    }
+
+    std::ofstream out(filePath, std::ios::binary);
+    if (!out) {
+        shine_close(enc);
+        errOut = "Could not create output MP3 file: " + filePath;
+        return false;
+    }
+
+    const int spp = shine_samples_per_pass(enc); // 1152 frames per MPEG-1 Layer III pass
+    std::vector<int16_t> chunkI16(static_cast<size_t>(spp) * 2, 0);
+    const size_t totalFrames = pcm.size() / 2;
+    size_t offset = 0;
+
+    while (offset < totalFrames) {
+        const size_t n = std::min<size_t>(static_cast<size_t>(spp), totalFrames - offset);
+        for (size_t i = 0; i < n; ++i) {
+            float l = std::clamp(pcm[(offset + i) * 2 + 0], -1.0f, 1.0f);
+            float r = std::clamp(pcm[(offset + i) * 2 + 1], -1.0f, 1.0f);
+            chunkI16[i * 2 + 0] = static_cast<int16_t>(std::lrintf(l * 32767.0f));
+            chunkI16[i * 2 + 1] = static_cast<int16_t>(std::lrintf(r * 32767.0f));
+        }
+        if (n < static_cast<size_t>(spp)) {
+            std::memset(chunkI16.data() + n * 2, 0, (static_cast<size_t>(spp) - n) * 2 * sizeof(int16_t));
+        }
+        int written = 0;
+        unsigned char* mp3Data = shine_encode_buffer_interleaved(enc, chunkI16.data(), &written);
+        if (mp3Data && written > 0) {
+            out.write(reinterpret_cast<const char*>(mp3Data), written);
+        }
+        offset += n;
+    }
+
+    int flushed = 0;
+    unsigned char* flushData = shine_flush(enc, &flushed);
+    if (flushData && flushed > 0) {
+        out.write(reinterpret_cast<const char*>(flushData), flushed);
+    }
+
+    shine_close(enc);
+    out.flush();
+    if (!out.good()) {
+        errOut = "I/O error while writing MP3 file.";
+        return false;
+    }
+    return true;
 }
 
 // ---- UI Snapshot Generation (LED states + 3-char 7-segment display!) ----

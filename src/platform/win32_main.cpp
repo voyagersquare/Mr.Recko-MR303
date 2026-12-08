@@ -20,6 +20,7 @@
 #include "platform/asio_host.h"
 #include "platform/resource.h"
 #include "platform/settings_dialog.h"
+#include "platform/song_arranger_window.h"
 #include "ui/sp303_layout.h"
 #include "ui/sp303_renderer.h"
 
@@ -52,6 +53,7 @@ enum class CaptureSourceMode : int {
 
 enum CmdId : UINT {
     IDM_FILE_SETTINGS = 1001,
+    IDM_FILE_SONG_ARRANGER,
     IDM_FILE_LOAD_PAD,
     IDM_FILE_EXPORT_WAV,
     IDM_FILE_EXPORT_TRIM,
@@ -928,7 +930,8 @@ void showTopPopupMenu(AppState& app, int menuIdx, POINT screenPt) {
     HMENU hPop = CreatePopupMenu();
     if (menuIdx == 0) {
         // File menu
-        AppendMenuW(hPop, MF_STRING, IDM_FILE_SETTINGS, L"&Audio / MIDI Settings...\tCtrl+,");
+        AppendMenuW(hPop, MF_STRING, IDM_FILE_SETTINGS,      L"&Audio / MIDI Settings...\tCtrl+,");
+        AppendMenuW(hPop, MF_STRING, IDM_FILE_SONG_ARRANGER, L"&Song Arranger (256 Steps — Play / WAV / MP3)...\tCtrl+G");
         AppendMenuW(hPop, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(hPop, MF_STRING, IDM_FILE_LOAD_PAD,    L"&Load Sample to Current Pad...\tCtrl+O");
         AppendMenuW(hPop, MF_STRING, IDM_FILE_EXPORT_WAV,  L"&Export Current Pad to WAV...");
@@ -1388,6 +1391,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             if (ctrl && wParam == VK_OEM_COMMA) { openAudioMidiSettings(*app); return 0; }
+            if (ctrl && wParam == 'G') { SendMessageW(hwnd, WM_COMMAND, IDM_FILE_SONG_ARRANGER, 0); return 0; }
             if (ctrl && wParam == 'O') { SendMessageW(hwnd, WM_COMMAND, IDM_FILE_LOAD_PAD, 0); return 0; }
             if (ctrl && wParam == 'S') { SendMessageW(hwnd, WM_COMMAND, IDM_FILE_SAVE_STATE, 0); return 0; }
             if (ctrl && wParam == 'R') { SendMessageW(hwnd, WM_COMMAND, IDM_FILE_RECORD_MASTER, 0); return 0; }
@@ -1415,6 +1419,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             if (cmd == IDM_FILE_SETTINGS) {
                 openAudioMidiSettings(*app);
+            } else if (cmd == IDM_FILE_SONG_ARRANGER) {
+                mr303::platform::openSongArrangerWindow(hwnd, &app->machine, [app]() {
+                    app->machine.saveStateToDir(app->dataDir);
+                });
             } else if (cmd == IDM_FILE_LOAD_PAD) {
                 std::string p = openAudioFileDialog(hwnd);
                 if (!p.empty()) {
@@ -1499,9 +1507,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 showShortcutsDialog(hwnd);
             } else if (cmd == IDM_HELP_ABOUT) {
                 MessageBoxW(hwnd,
-                    L"Mr.Recko MR-303 (v1.3)\n"
+                    L"Mr.Recko MR-303 (v1.4)\n"
                     L"Hardware-Accurate BOSS SP-303 Dr. Sample Standalone Emulator for Windows 11\n\n"
                     L"• 1:1 3D Blender Cycles Photorealistic UI (Vintage Olive-Tan Pads, Glossy Black Knobs)\n"
+                    L"• 256-Step Song Arranger (P1–P32 Pattern Chaining, Live Play/Stop, WAV & 320 kbps MP3 Export)\n"
                     L"• Dedicated Dark Audio / MIDI Settings Window (ASIO 2.x, WASAPI, Channel Pairs, Test Tone)\n"
                     L"• PC System Audio Loopback Capture + Master WAV Recorder\n"
                     L"• Universal MIDI Controller Support (Akai, Roland, Novation, NI, Arturia, Korg) + MIDI Learn\n"
@@ -1512,6 +1521,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_DESTROY:
+            mr303::platform::closeSongArrangerWindow();
             app->masterRecorder.stop();
             app->machine.saveStateToDir(app->dataDir);
             app->midiMapper.saveToFile(app->midiMapPath);

@@ -311,6 +311,58 @@ int main() {
         fs::remove(trimOut);
     }
 
-    std::cout << "\nALL MR.RECKO MR-303 DSP, HARDWARE STATE, MIDI, RECORDING & UI TESTS PASSED!\n";
+    // 8. Verify 256-Step Song Arranger (Play/Stop, Step Delete, Offline WAV & 320 kbps MP3 Export + Decode!)
+    {
+        SP303Machine songSp;
+        songSp.powerOn(true);
+        // Place P1 (Factory Demo Pattern A1) on step 0, step 1, and step 2; then delete step 1
+        songSp.setSongStep(0, 0);
+        songSp.setSongStep(1, 0);
+        songSp.setSongStep(2, 0);
+        songSp.setSongStep(1, -1); // Right-click delete simulation
+        auto snap = songSp.getSongSnapshot();
+        check(snap.filledSteps == 2 && snap.steps[0] == 0 && snap.steps[1] == -1 && snap.steps[2] == 0,
+              "Song Arranger stores 256 steps and deletes step cleanly");
+
+        // Toggle PLAY/STOP live playback & verify step advances past step 0 -> step 2!
+        songSp.setSongLoop(false);
+        songSp.toggleSongPlayStop();
+        check(songSp.getSongSnapshot().playing && songSp.getSongSnapshot().currentStep == 0,
+              "Song Arranger PLAY starts at first filled step");
+
+        // Factory Pattern A1 is 2 bars @ 92 BPM (~5.22s); run ~6.0s of audio to cross into step 2!
+        double energy = 0.0;
+        bool reachedStep2 = false;
+        for (int b = 0; b < 540; ++b) {
+            songSp.processAudioBlock(nullptr, out.data(), 512, 0);
+            for (float s : out) energy += std::fabs(s);
+            if (songSp.getSongSnapshot().currentStep == 2) reachedStep2 = true;
+        }
+        check(energy > 50.0, "Song Arranger live playback produces punchy audio");
+        check(reachedStep2, "Song Arranger seamlessly advances from step 0 -> step 2 skipping deleted step 1");
+
+        songSp.toggleSongPlayStop();
+        check(!songSp.getSongSnapshot().playing, "Song Arranger STOP stops playback cleanly");
+
+        // Export 256-step song to WAV
+        std::string songWav = (tmpDir / "mr303_song_test.wav").string();
+        std::string err;
+        check(songSp.exportSongToWav(songWav, err), "Song Arranger exports full WAV offline");
+        check(fs::exists(songWav) && fs::file_size(songWav) > 44100 * 4 * 4,
+              "Exported Song WAV has expected stereo duration");
+
+        // Export 256-step song to 320 kbps MP3 & decode back via miniaudio MP3 decoder!
+        std::string songMp3 = (tmpDir / "mr303_song_test.mp3").string();
+        check(songSp.exportSongToMp3(songMp3, 320, err), "Song Arranger exports full 320 kbps MP3 offline");
+        check(fs::exists(songMp3) && fs::file_size(songMp3) > 50000, "Exported Song MP3 is non-empty");
+        SampleSlot decodedMp3;
+        check(loadAudioFileToSlot(songMp3, decodedMp3, SamplingGrade::Standard, false) && decodedMp3.totalFrames() > 44100 * 5,
+              "Exported MP3 decodes cleanly as valid MPEG-1 Layer III audio");
+
+        fs::remove(songWav);
+        fs::remove(songMp3);
+    }
+
+    std::cout << "\nALL MR.RECKO MR-303 DSP, HARDWARE STATE, MIDI, RECORDING, SONG ARRANGER & UI TESTS PASSED!\n";
     return 0;
 }

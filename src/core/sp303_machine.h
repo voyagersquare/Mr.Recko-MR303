@@ -127,6 +127,29 @@ public:
     MachineMode mode() const { return mode_; }
     double remainingStdMonoSeconds(bool card) const;
 
+    // 256-Step Song Arranger (chains SP-303 patterns P1..P32 into a full song + WAV/MP3 export!)
+    static constexpr int kSongMaxSteps = 256;
+    struct SongSnapshot {
+        std::array<int8_t, kSongMaxSteps> steps{};  // -1 = empty, 0..31 = P1..P32
+        std::array<bool, kTotalPads> patternHasData{};
+        std::array<int, kTotalPads> patternMeasures{};
+        bool playing = false;
+        bool loop = true;
+        int currentStep = -1; // 0..255 when playing, -1 when stopped
+        float bpm = 92.0f;
+        double totalDurationSec = 0.0;
+        int filledSteps = 0;
+    };
+    void setSongStep(int step0to255, int pattern0to31); // -1 clears step
+    void clearSongSteps();
+    void setSongLoop(bool loop);
+    void startSongPlay(int startStep = 0);
+    void stopSongPlay();
+    void toggleSongPlayStop();
+    SongSnapshot getSongSnapshot() const;
+    bool exportSongToWav(const std::string& filePath, std::string& errOut);
+    bool exportSongToMp3(const std::string& filePath, int bitrateKbps, std::string& errOut);
+
 private:
     mutable std::mutex mutex_;
 
@@ -222,6 +245,12 @@ private:
     double seqTickPos_ = 0.0;
     int seqLastTickInt_ = -1;
 
+    // 256-Step Song Arranger State
+    std::array<int8_t, kSongMaxSteps> songSteps_{};
+    bool songPlaying_ = false;
+    bool songLoop_ = true;
+    int songCurrentStep_ = -1;
+
     // Pattern Recording State
     int recPatternIdx_ = -1;
     int recPatternLen_ = 2;
@@ -280,6 +309,8 @@ private:
     void handleEffectButtonUp(EffectType fxType, int ctrlId);
     void handleTapTempo();
     void advanceSequencer(int numFrames);
+    int findNextSongStep(int startFrom) const;
+    bool renderSongOffline(std::vector<float>& outStereoInterleaved, std::string& errOut);
     bool checkWriteProtected(bool isCardOp);
     double usedStdMonoSeconds(bool card) const;
     float calcBlinkWave(LedMode m) const;
