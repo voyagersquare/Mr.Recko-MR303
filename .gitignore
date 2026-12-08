@@ -1,0 +1,10 @@
+build/
+build-linux/
+build-win/
+blender/textures/
+mr303_data/
+*.o
+*.obj
+*.pdb
+*.user
+.DS_Store

@@ -1,0 +1,284 @@
+#pragma once
+#include "core/sp303_types.h"
+#include "dsp/sp303_effects.h"
+#include "dsp/voice_engine.h"
+#include "ui/sp303_layout.h"
+#include <array>
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace mr303 {
+
+enum class MachineMode : uint8_t {
+    PowerOff = 0,
+    Booting,
+    Normal,
+    // Sample / Resample workflow
+    SampleStandbySelectPad,
+    SampleStandbyArmed,
+    SampleWaitingAutoTrigger,
+    SamplingActive,
+    ResampleSelectSource,
+    ResampleSelectDestPad,
+    ResampleArmed,
+    ResamplingActive,
+    AutoSampleThresholdEdit,
+    // Edit modes
+    EditStartEndLevel,
+    EditTimeBpm,
+    // Delete / Truncate / Exchange
+    DeleteSelectPad,
+    DeleteConfirm,
+    TruncateConfirm,
+    DeleteAllSelectMem,
+    DeleteAllConfirm,
+    ExchangeSelectFirst,
+    ExchangeSelectSecond,
+    ExchangeConfirm,
+    // Pattern Sequencer
+    PatternRecSelectPad,
+    PatternRecStandby,
+    PatternRecCountIn,
+    PatternRecActive,
+    // SmartMedia Card operations
+    CardFormatSelectBank,
+    CardFormatConfirm,
+    CardSaveSelectArea,
+    CardSaveConfirm,
+    CardLoadSelectArea,
+    CardLoadConfirm,
+    CardImportSelectBank,
+    CardImportConfirm,
+    // Boot utility modes
+    BootMidiSyncEdit,
+    BootInitConfirm,
+    BusyProgress // Short animated Pads 1..8 progress bar like real SP-303
+};
+
+class SP303Machine {
+public:
+    SP303Machine();
+
+    // Power & Boot
+    void powerOn(bool skipBootDelay = false);
+    void powerOff();
+    bool isPoweredOn() const { return poweredOn_; }
+
+    // Front Panel Interaction (called from UI thread)
+    void onButtonDown(int controlId);
+    void onButtonUp(int controlId);
+    void onKnobChanged(int knobId, float norm01);
+    void setMicLevel(float norm01);
+
+    // Direct Host Convenience Helpers (Drag&Drop, Menu actions, SmartMedia card)
+    bool loadAudioToPad(int bank0to3, int pad0to7, const std::string& filePath);
+    bool exportPadToWav(int bank0to3, int pad0to7, const std::string& filePath, bool trimmedOnly = false);
+    void setCardInserted(bool inserted);
+    bool isCardInserted() const { return cardInserted_; }
+    void setCardWriteProtect(bool protect) { cardWriteProtect_ = protect; }
+    bool isCardWriteProtect() const { return cardWriteProtect_; }
+    void setInternalProtect(bool protect) { internalProtect_ = protect; }
+    bool isInternalProtect() const { return internalProtect_; }
+    void setUnlimitedMemory(bool unlimited) { unlimitedMemory_ = unlimited; }
+    bool isUnlimitedMemory() const { return unlimitedMemory_; }
+    void resetFactoryData();
+    void setSmartMediaDir(const std::string& dirPath);
+    bool importCardFolderWavs(int destBank0to3);
+
+    // Save/Load complete machine state to/from folder
+    bool saveStateToDir(const std::string& dirPath);
+    bool loadStateFromDir(const std::string& dirPath);
+
+    // MIDI Input (called from WinMM MIDI callback thread)
+    void onMidiShortMessage(uint8_t status, uint8_t data1, uint8_t data2);
+    void setMidiChannel(int ch1to16);
+    int midiChannel() const { return midiChannel_; }
+    void setMidiSyncMode(MidiSyncMode m) { midiSyncMode_ = m; }
+    MidiSyncMode midiSyncMode() const { return midiSyncMode_; }
+    void setRhythmModuleMap(bool enable) { rhythmModuleMap_ = enable; }
+    bool rhythmModuleMap() const { return rhythmModuleMap_; }
+
+    // Real-Time Audio Callback (44.1 kHz Stereo Duplex)
+    void processAudioBlock(const float* inInterleaved, float* outInterleaved, int numFrames, int inChannels);
+
+    // UI Snapshot for 60 FPS rendering
+    struct UiSnapshot {
+        bool poweredOn = true;
+        std::array<float, ui::kControlCount> ledBrightness{}; // 0.0 .. 1.0
+        std::array<float, ui::kKnobCount> knobValues{};
+        float peakLed = 0.0f;
+        float micLevel = 0.5f;
+        Display3Seg display{};
+        int activeBank = 0;
+        int currentPad = 0;
+        bool patternSelect = false;
+        EffectType activeEffect = EffectType::None;
+        int selectedMfx = 1;
+        float patternBpm = 92.0f;
+        std::string statusHint; // Optional subtle tooltip for Windows menu/titlebar
+    };
+    UiSnapshot getUiSnapshot() const;
+
+    // Inspection helpers (for unit tests & status bar)
+    const SampleSlot& sampleSlot(int idx) const { return samples_[idx]; }
+    const PatternSlot& patternSlot(int idx) const { return patterns_[idx]; }
+    MachineMode mode() const { return mode_; }
+    double remainingStdMonoSeconds(bool card) const;
+
+private:
+    mutable std::mutex mutex_;
+
+    bool poweredOn_ = false;
+    MachineMode mode_ = MachineMode::PowerOff;
+    double elapsedSec_ = 0.0;
+    double bootTimerSec_ = 0.0;
+
+    // Memory & Protection
+    bool internalProtect_ = false; // Unlocked by default for smooth PC UX (toggleable via menu or REMAIN+Power)
+    bool cardInserted_ = true;     // Virtual 64MB SmartMedia inserted by default
+    bool cardFormatted_ = true;
+    bool cardWriteProtect_ = false;
+    bool unlimitedMemory_ = false;
+    std::string smartMediaDir_;
+
+    std::array<SampleSlot, kTotalPads> samples_{};
+    std::array<PatternSlot, kTotalPads> patterns_{};
+
+    // 7 SmartMedia Backup Sets (each stores 16 internal samples or 16 internal patterns)
+    struct SampleBackupSet { bool used = false; std::array<SampleSlot, 16> banksAB{}; };
+    struct PatternBackupSet { bool used = false; std::array<PatternSlot, 16> banksAB{}; };
+    std::array<SampleBackupSet, kBackupSets> sampleBackups_{};
+    std::array<PatternBackupSet, kBackupSets> patternBackups_{};
+
+    // Knobs (0..1)
+    std::array<float, ui::kKnobCount> knobs_{0.78f, 0.50f, 0.50f, 0.50f};
+    float micLevel_ = 0.70f;
+
+    // Held button states for multi-button hardware combos
+    std::array<bool, ui::kControlCount> btnHeld_{};
+
+    // Panel State
+    int activeSampleBank_ = 0;  // 0..3 (A..D)
+    int activePatternBank_ = 0; // 0..3 (A..D)
+    int currentPad_ = 0;        // 0..31 (or kExtSourcePad)
+    bool patternSelectMode_ = false;
+
+    // External Source
+    bool extSourceActive_ = false;
+    bool extSourceStereo_ = true;
+    bool extSourceGate_ = false;
+    bool extSourceFxAssign_ = true;
+    float extSourceLevel_ = 0.85f;
+
+    // Effects State
+    EffectType activeEffect_ = EffectType::None;
+    EffectType grabPrevEffect_ = EffectType::None;
+    bool effectGrabActive_ = false;
+    int selectedMfx_ = 1; // 1..21
+    bool fxAllPads_ = false;
+    // Per-effect stored knob settings (CTRL 1, 2, 3) so switching effects recalls naturally
+    std::array<std::array<float, 3>, 27> fxKnobStore_{};
+
+    // Sampling / Resampling State
+    SamplingGrade recGrade_ = SamplingGrade::Standard;
+    bool recStereo_ = true;
+    int recTargetPad_ = -1;
+    int autoSampleThreshold_ = 0; // 0 = OFF, 1..8
+    float recPreBpm_ = 0.0f;      // 0 = unset ("---"), else 40..200
+    float recInputGain_ = 1.0f;
+    std::vector<float> recBufL_, recBufR_;
+    double recDecimAccum_ = 0.0;
+    float recLpStateL_ = 0.f, recLpStateR_ = 0.f;
+
+    // Mark / Fine Edit State
+    bool markWaitingEnd_ = false;
+    int markTempStartFrame_ = 0;
+    int editOrigStartFrame_ = 0;
+    int editOrigEndFrame_ = 0;
+    int editFineOffsetStart_ = 0;
+    int editFineOffsetEnd_ = 0;
+
+    // Delete / Exchange / Backup temp state
+    int pendingPadA_ = -1;
+    int pendingPadB_ = -1;
+    bool pendingMemIsCard_ = false;
+    int pendingArea_ = -1;
+    bool pendingOpIsPattern_ = false;
+    double busyTimerSec_ = 0.0;
+    double busyTotalSec_ = 0.45;
+    MachineMode busyNextMode_ = MachineMode::Normal;
+
+    // Pattern Sequencer State
+    float patternBpm_ = 92.0f;
+    bool patternPlaying_ = false;
+    int playingPatternIdx_ = -1;
+    int armedSyncPatternIdx_ = 0;
+    double seqTickPos_ = 0.0;
+    int seqLastTickInt_ = -1;
+
+    // Pattern Recording State
+    int recPatternIdx_ = -1;
+    int recPatternLen_ = 2;
+    QuantizeMode quantizeMode_ = QuantizeMode::Q16;
+    bool recLengthEdit_ = false;
+    bool recQuantizeEdit_ = false;
+    bool recMetronomeLevelEdit_ = false;
+    bool recTimeBpmEdit_ = false;
+    bool patternEraseMode_ = false;
+    float metronomeLevel_ = 0.65f;
+    int countInBeatsLeft_ = 4;
+    double countInPhase_ = 0.0;
+    // Metronome click synthesis
+    int metroClickSamplesLeft_ = 0;
+    float metroClickFreq_ = 1200.f;
+    float metroClickPhase_ = 0.f;
+
+    // Tap Tempo
+    double tapTimes_[4]{};
+    int tapCount_ = 0;
+
+    // MIDI State
+    int midiChannel_ = 1; // 1..16
+    MidiSyncMode midiSyncMode_ = MidiSyncMode::Auto;
+    bool rhythmModuleMap_ = false;
+    bool midiClockActive_ = false;
+    double lastMidiClockTime_ = -10.0;
+    double midiClockPeriodSmooth_ = 0.0;
+
+    // Display Transient Message
+    std::string tempDisplayText_;
+    double tempDisplayTimer_ = 0.0;
+    bool tempDisplayBlinkDots_ = false;
+
+    // Peak Meter
+    float peakMeter_ = 0.0f;
+    float peakHoldTimer_ = 0.0f;
+
+    // Audio DSP Engines
+    dsp::VoiceEngine voices_;
+    dsp::SP303EffectsProcessor fx_;
+
+    // Internal helpers
+    void initDefaultFxKnobs();
+    void showTempDisplay(const std::string& text, double seconds = 1.4, bool blinkDots = false);
+    void setDisplayText(Display3Seg& disp, const std::string& s) const;
+    float computeSyncBpm() const;
+    int quantizeTick(int rawTick, int totalTicks) const;
+    void fireMetronomeClick(bool downbeat);
+    void startSamplingNow();
+    void finishSampling(bool autoPlay);
+    void startBusyAnimation(double sec, MachineMode nextMode = MachineMode::Normal);
+    void handlePadPressNormal(int localPad, float velocity = 1.0f);
+    void handlePadReleaseNormal(int localPad);
+    void handleEffectButtonDown(EffectType fxType, int ctrlId);
+    void handleEffectButtonUp(EffectType fxType, int ctrlId);
+    void handleTapTempo();
+    void advanceSequencer(int numFrames);
+    bool checkWriteProtected(bool isCardOp);
+    double usedStdMonoSeconds(bool card) const;
+    float calcBlinkWave(LedMode m) const;
+};
+
+} // namespace mr303
