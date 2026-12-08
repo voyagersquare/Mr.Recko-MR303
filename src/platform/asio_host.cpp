@@ -12,16 +12,24 @@
 
 #include "platform/asio_host.h"
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <set>
 
 namespace mr303::platform {
 
-namespace {
-
-// Exact Steinberg ASIO 2.3 ABI structs (4-byte packed on Windows)
+// Exact Steinberg ASIO 2.3 ABI structs.
+// CRITICAL: Steinberg asio.h uses pack(8) on _WIN64 and pack(4) on 32-bit x86!
+#if defined(_WIN64)
+#pragma pack(push, 8)
+#else
 #pragma pack(push, 4)
+#endif
 
 using ASIOBool = long;
 using ASIOError = long;
@@ -40,6 +48,15 @@ constexpr ASIOSampleType ASIOSTInt32LSB16 = 24;
 constexpr ASIOSampleType ASIOSTInt32LSB18 = 25;
 constexpr ASIOSampleType ASIOSTInt32LSB20 = 26;
 constexpr ASIOSampleType ASIOSTInt32LSB24 = 27;
+
+// ASIO 2.x asioMessage selectors
+constexpr long kAsioSelectorSupported    = 1;
+constexpr long kAsioEngineVersion        = 2;
+constexpr long kAsioResetRequest         = 3;
+constexpr long kAsioBufferSizeChange     = 4;
+constexpr long kAsioResyncRequest        = 5;
+constexpr long kAsioLatenciesChanged     = 6;
+constexpr long kAsioSupportsTimeInfo     = 7;
 
 struct ASIOSamples { unsigned long hi; unsigned long lo; };
 struct ASIOTimeStamp { unsigned long hi; unsigned long lo; };
@@ -96,32 +113,44 @@ struct ASIOCallbacks {
     ASIOTime* (*bufferSwitchTimeInfo)(ASIOTime* params, long doubleBufferIndex, ASIOBool directProcess);
 };
 
-// Exact COM interface layout for IASIO
-struct IASIO : public IUnknown {
-    virtual ASIOBool init(void* sysHandle) = 0;
-    virtual void getDriverName(char* name) = 0;
-    virtual long getDriverVersion() = 0;
-    virtual void getErrorMessage(char* string) = 0;
-    virtual ASIOError start() = 0;
-    virtual ASIOError stop() = 0;
-    virtual ASIOError getChannels(long* numInputChannels, long* numOutputChannels) = 0;
-    virtual ASIOError getLatencies(long* inputLatency, long* outputLatency) = 0;
-    virtual ASIOError getBufferSize(long* minSize, long* maxSize, long* preferredSize, long* granularity) = 0;
-    virtual ASIOError canSampleRate(ASIOSampleRate sampleRate) = 0;
-    virtual ASIOError getSampleRate(ASIOSampleRate* sampleRate) = 0;
-    virtual ASIOError setSampleRate(ASIOSampleRate sampleRate) = 0;
-    virtual ASIOError getClockSources(ASIOClockSource* clocks, long* numSources) = 0;
-    virtual ASIOError setClockSource(long reference) = 0;
-    virtual ASIOError getSamplePosition(ASIOSamples* sPos, ASIOTimeStamp* tStamp) = 0;
-    virtual ASIOError getChannelInfo(ASIOChannelInfo* info) = 0;
-    virtual ASIOError createBuffers(ASIOBufferInfo* bufferInfos, long numChannels, long bufferSize, ASIOCallbacks* callbacks) = 0;
-    virtual ASIOError disposeBuffers() = 0;
-    virtual ASIOError controlPanel() = 0;
-    virtual ASIOError future(long selector, void* opt) = 0;
-    virtual ASIOError outputReady() = 0;
+// Explicit C-style COM vtable for IASIO.
+// Using an explicit lpVtbl struct guarantees 100% binary compatibility across MinGW GCC and MSVC
+// and prevents C++ compiler devirtualization of abstract COM interfaces!
+struct IASIO_C;
+struct IASIOVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IASIO_C* This, REFIID riid, void** ppvObject);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(IASIO_C* This);
+    ULONG   (STDMETHODCALLTYPE *Release)(IASIO_C* This);
+    ASIOBool  (*init)(IASIO_C* This, void* sysHandle);
+    void      (*getDriverName)(IASIO_C* This, char* name);
+    long      (*getDriverVersion)(IASIO_C* This);
+    void      (*getErrorMessage)(IASIO_C* This, char* string);
+    ASIOError (*start)(IASIO_C* This);
+    ASIOError (*stop)(IASIO_C* This);
+    ASIOError (*getChannels)(IASIO_C* This, long* numInputChannels, long* numOutputChannels);
+    ASIOError (*getLatencies)(IASIO_C* This, long* inputLatency, long* outputLatency);
+    ASIOError (*getBufferSize)(IASIO_C* This, long* minSize, long* maxSize, long* preferredSize, long* granularity);
+    ASIOError (*canSampleRate)(IASIO_C* This, ASIOSampleRate sampleRate);
+    ASIOError (*getSampleRate)(IASIO_C* This, ASIOSampleRate* sampleRate);
+    ASIOError (*setSampleRate)(IASIO_C* This, ASIOSampleRate sampleRate);
+    ASIOError (*getClockSources)(IASIO_C* This, ASIOClockSource* clocks, long* numSources);
+    ASIOError (*setClockSource)(IASIO_C* This, long reference);
+    ASIOError (*getSamplePosition)(IASIO_C* This, ASIOSamples* sPos, ASIOTimeStamp* tStamp);
+    ASIOError (*getChannelInfo)(IASIO_C* This, ASIOChannelInfo* info);
+    ASIOError (*createBuffers)(IASIO_C* This, ASIOBufferInfo* bufferInfos, long numChannels, long bufferSize, ASIOCallbacks* callbacks);
+    ASIOError (*disposeBuffers)(IASIO_C* This);
+    ASIOError (*controlPanel)(IASIO_C* This);
+    ASIOError (*future)(IASIO_C* This, long selector, void* opt);
+    ASIOError (*outputReady)(IASIO_C* This);
+};
+
+struct IASIO_C {
+    const IASIOVtbl* lpVtbl;
 };
 
 #pragma pack(pop)
+
+namespace {
 
 std::string w2u(const std::wstring& ws) {
     if (ws.empty()) return {};
@@ -137,6 +166,99 @@ std::wstring u2w(const std::string& s) {
     std::wstring out(sz > 0 ? sz - 1 : 0, L'\0');
     if (sz > 1) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, out.data(), sz);
     return out;
+}
+
+std::string toLowerAscii(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+// Check that a registered ASIO InprocServer32 DLL exists on disk and matches our process architecture (x64).
+bool isValidAsioDllForArch(const std::wstring& path) {
+    if (path.empty()) return false;
+    HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+
+    IMAGE_DOS_HEADER dos{};
+    DWORD bytesRead = 0;
+    bool ok = false;
+    if (ReadFile(hFile, &dos, sizeof(dos), &bytesRead, nullptr) &&
+        bytesRead == sizeof(dos) && dos.e_magic == IMAGE_DOS_SIGNATURE && dos.e_lfanew > 0) {
+        if (SetFilePointer(hFile, dos.e_lfanew, nullptr, FILE_BEGIN) != INVALID_SET_FILE_POINTER) {
+            DWORD peSig = 0;
+            IMAGE_FILE_HEADER fileHdr{};
+            if (ReadFile(hFile, &peSig, sizeof(peSig), &bytesRead, nullptr) &&
+                bytesRead == sizeof(peSig) && peSig == IMAGE_NT_SIGNATURE &&
+                ReadFile(hFile, &fileHdr, sizeof(fileHdr), &bytesRead, nullptr) &&
+                bytesRead == sizeof(fileHdr)) {
+#if defined(_WIN64)
+                ok = (fileHdr.Machine == IMAGE_FILE_MACHINE_AMD64);
+#else
+                ok = (fileHdr.Machine == IMAGE_FILE_MACHINE_I386);
+#endif
+            }
+        }
+    }
+    CloseHandle(hFile);
+    return ok;
+}
+
+std::wstring lookupClsidInprocDll(const std::wstring& clsidStr) {
+    std::wstring keyPath = L"SOFTWARE\\Classes\\CLSID\\" + clsidStr + L"\\InprocServer32";
+    HKEY hKey = nullptr;
+    REGSAM sam = KEY_READ;
+#if defined(_WIN64)
+    sam |= KEY_WOW64_64KEY;
+#endif
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, keyPath.c_str(), 0, sam, &hKey) != ERROR_SUCCESS) {
+        return {};
+    }
+    wchar_t rawBuf[1024]{};
+    DWORD sz = sizeof(rawBuf);
+    DWORD type = 0;
+    std::wstring result;
+    if (RegQueryValueExW(hKey, nullptr, nullptr, &type, reinterpret_cast<LPBYTE>(rawBuf), &sz) == ERROR_SUCCESS &&
+        (type == REG_SZ || type == REG_EXPAND_SZ) && rawBuf[0]) {
+        wchar_t expBuf[1024]{};
+        DWORD n = ExpandEnvironmentStringsW(rawBuf, expBuf, 1024);
+        result = (n > 0 && n < 1024) ? std::wstring(expBuf) : std::wstring(rawBuf);
+        // Strip surrounding quotes if present
+        if (result.size() >= 2 && result.front() == L'"' && result.back() == L'"') {
+            result = result.substr(1, result.size() - 2);
+        }
+    }
+    RegCloseKey(hKey);
+    return result;
+}
+
+bool isValidVtbl(const IASIO_C* drv) {
+    if (!drv || !drv->lpVtbl) return false;
+    const auto* v = drv->lpVtbl;
+    return v->Release && v->init && v->getDriverName && v->getErrorMessage &&
+           v->start && v->stop && v->getChannels && v->getBufferSize &&
+           v->canSampleRate && v->getSampleRate && v->setSampleRate &&
+           v->getChannelInfo && v->createBuffers && v->disposeBuffers;
+}
+
+// Exception-protected wrapper for 3rd-party ASIO COM DLL calls (native SEH on MSVC, C++ try/catch on MinGW).
+template <typename Fn>
+bool safeCallDriver(Fn&& fn) {
+#if defined(_MSC_VER)
+    __try {
+        fn();
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#else
+    try {
+        fn();
+        return true;
+    } catch (...) {
+        return false;
+    }
+#endif
 }
 
 float readAsioSample(const void* buf, ASIOSampleType type, int idx) {
@@ -209,7 +331,7 @@ void writeAsioSample(void* buf, ASIOSampleType type, int idx, float val) {
 } // namespace
 
 struct AsioHost::Impl {
-    IASIO* driver = nullptr;
+    IASIO_C* driver = nullptr;
     bool buffersCreated = false;
     bool postOutput = false;
     int bufSize = 0;
@@ -221,39 +343,63 @@ struct AsioHost::Impl {
     std::vector<float> tmpOut;
     ASIOCallbacks callbacks{};
     AsioProcessCallback processCb;
+    AsioResetCallback resetCb;
 
-    static Impl* s_active;
+    std::atomic<bool> callbackEnabled{false};
+    std::mutex cbMutex;
+
+    static std::atomic<Impl*> s_active;
 
     static void cbBufferSwitch(long doubleBufferIndex, ASIOBool /*directProcess*/) {
-        Impl* self = s_active;
-        if (!self || !self->driver || !self->processCb) return;
-        int n = self->bufSize;
-        if (n <= 0) return;
+        Impl* self = s_active.load(std::memory_order_acquire);
+        if (!self || !self->callbackEnabled.load(std::memory_order_acquire)) return;
+        if (doubleBufferIndex != 0 && doubleBufferIndex != 1) return;
 
-        // Read up to 2 input channels interleaved
-        if (self->nIn > 0) {
+        // Non-blocking lock in realtime audio thread; if stopAndClose holds cbMutex we exit immediately.
+        std::unique_lock<std::mutex> lock(self->cbMutex, std::try_to_lock);
+        if (!lock.owns_lock()) return;
+        if (!self->callbackEnabled.load(std::memory_order_relaxed)) return;
+
+        IASIO_C* drv = self->driver;
+        if (!drv || !drv->lpVtbl || !self->processCb) return;
+
+        const int n = self->bufSize;
+        const int nIn = self->nIn;
+        const int nOut = self->nOut;
+        if (n <= 0 || nOut <= 0) return;
+        if (static_cast<int>(self->bufInfos.size()) < nIn + nOut) return;
+        if (static_cast<int>(self->chTypes.size()) < nIn + nOut) return;
+        if (static_cast<int>(self->tmpOut.size()) < n * 2) return;
+
+        // Read input channels interleaved
+        if (nIn > 0 && static_cast<int>(self->tmpIn.size()) >= n * nIn) {
             for (int i = 0; i < n; ++i) {
-                for (int c = 0; c < self->nIn; ++c) {
+                for (int c = 0; c < nIn; ++c) {
                     void* b = self->bufInfos[c].buffers[doubleBufferIndex];
-                    self->tmpIn[i * self->nIn + c] = b ? readAsioSample(b, self->chTypes[c], i) : 0.f;
+                    self->tmpIn[static_cast<size_t>(i) * nIn + c] =
+                        b ? readAsioSample(b, self->chTypes[c], i) : 0.f;
                 }
             }
         }
 
-        self->processCb(self->nIn > 0 ? self->tmpIn.data() : nullptr,
-                        self->tmpOut.data(), n, self->nIn);
+        self->processCb(nIn > 0 ? self->tmpIn.data() : nullptr,
+                        self->tmpOut.data(), n, nIn);
 
-        // Write 2 stereo output channels
-        for (int c = 0; c < self->nOut; ++c) {
-            int bi = self->nIn + c;
+        // Write output channels
+        for (int c = 0; c < nOut; ++c) {
+            const int bi = nIn + c;
             void* b = self->bufInfos[bi].buffers[doubleBufferIndex];
             if (!b) continue;
+            const ASIOSampleType st = self->chTypes[bi];
+            const int stereoCh = c & 1;
             for (int i = 0; i < n; ++i) {
-                writeAsioSample(b, self->chTypes[bi], i, self->tmpOut[i * 2 + (c & 1)]);
+                writeAsioSample(b, st, i, self->tmpOut[static_cast<size_t>(i) * 2 + stereoCh]);
             }
         }
 
-        if (self->postOutput) self->driver->outputReady();
+        if (self->postOutput && drv->lpVtbl->outputReady) {
+            drv->lpVtbl->outputReady(drv);
+        }
     }
 
     static ASIOTime* cbBufferSwitchTimeInfo(ASIOTime* params, long doubleBufferIndex, ASIOBool directProcess) {
@@ -264,61 +410,104 @@ struct AsioHost::Impl {
     static void cbSampleRateDidChange(ASIOSampleRate /*sRate*/) {}
 
     static long cbAsioMessage(long selector, long value, void* /*message*/, double* /*opt*/) {
-        // kAsioSelectorSupported = 1, kAsioEngineVersion = 2, kAsioSupportsTimeInfo = 7
-        if (selector == 1) {
-            if (value == 2 || value == 3 || value == 7) return 1;
-            return 0;
+        switch (selector) {
+            case kAsioSelectorSupported:
+                if (value == kAsioEngineVersion ||
+                    value == kAsioResetRequest ||
+                    value == kAsioResyncRequest ||
+                    value == kAsioLatenciesChanged ||
+                    value == kAsioSupportsTimeInfo) {
+                    return 1;
+                }
+                return 0;
+            case kAsioEngineVersion:
+                return 2; // ASIO 2.0
+            case kAsioResetRequest: {
+                Impl* self = s_active.load(std::memory_order_acquire);
+                if (self && self->resetCb) {
+                    self->resetCb();
+                }
+                return 1;
+            }
+            case kAsioBufferSizeChange:
+                return 0;
+            case kAsioResyncRequest:
+            case kAsioLatenciesChanged:
+            case kAsioSupportsTimeInfo:
+                return 1;
+            default:
+                return 0;
         }
-        if (selector == 2) return 2; // ASIO 2.0
-        if (selector == 7) return 1;
-        return 0;
     }
 };
 
-AsioHost::Impl* AsioHost::Impl::s_active = nullptr;
+std::atomic<AsioHost::Impl*> AsioHost::Impl::s_active{nullptr};
 
-AsioHost::AsioHost() : impl_(new Impl()) {
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-}
+AsioHost::AsioHost() : impl_(new Impl()) {}
 
 AsioHost::~AsioHost() {
     stopAndClose();
     delete impl_;
+    impl_ = nullptr;
 }
 
 std::vector<AsioDriverDesc> AsioHost::enumerateDrivers() {
     std::vector<AsioDriverDesc> list;
+    std::set<std::string> seenClsids;
+
     HKEY hAsio = nullptr;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ASIO", 0, KEY_READ, &hAsio) != ERROR_SUCCESS) {
+    REGSAM sam = KEY_READ;
+#if defined(_WIN64)
+    sam |= KEY_WOW64_64KEY;
+#endif
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ASIO", 0, sam, &hAsio) != ERROR_SUCCESS) {
         return list;
     }
+
     DWORD idx = 0;
     wchar_t subKeyName[256];
     DWORD subKeyLen = 256;
     while (RegEnumKeyExW(hAsio, idx++, subKeyName, &subKeyLen, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
         HKEY hSub = nullptr;
-        if (RegOpenKeyExW(hAsio, subKeyName, 0, KEY_READ, &hSub) == ERROR_SUCCESS) {
+        if (RegOpenKeyExW(hAsio, subKeyName, 0, sam, &hSub) == ERROR_SUCCESS) {
             wchar_t clsidBuf[128]{};
             wchar_t descBuf[256]{};
             DWORD cSize = sizeof(clsidBuf);
             DWORD dSize = sizeof(descBuf);
-            if (RegQueryValueExW(hSub, L"CLSID", nullptr, nullptr, reinterpret_cast<LPBYTE>(clsidBuf), &cSize) == ERROR_SUCCESS) {
-                std::wstring disp = subKeyName;
-                if (RegQueryValueExW(hSub, L"Description", nullptr, nullptr, reinterpret_cast<LPBYTE>(descBuf), &dSize) == ERROR_SUCCESS && descBuf[0]) {
-                    disp = descBuf;
+            if (RegQueryValueExW(hSub, L"CLSID", nullptr, nullptr, reinterpret_cast<LPBYTE>(clsidBuf), &cSize) == ERROR_SUCCESS &&
+                clsidBuf[0]) {
+                std::wstring wClsid(clsidBuf);
+                std::wstring dllPath = lookupClsidInprocDll(wClsid);
+                // Only list drivers with an existing, matching-architecture (64-bit) COM DLL!
+                if (!dllPath.empty() && isValidAsioDllForArch(dllPath)) {
+                    std::string clsidUtf8 = w2u(wClsid);
+                    std::string keyLower = toLowerAscii(clsidUtf8);
+                    if (seenClsids.insert(keyLower).second) {
+                        std::wstring disp = subKeyName;
+                        if (RegQueryValueExW(hSub, L"Description", nullptr, nullptr, reinterpret_cast<LPBYTE>(descBuf), &dSize) == ERROR_SUCCESS && descBuf[0]) {
+                            disp = descBuf;
+                        }
+                        list.push_back(AsioDriverDesc{w2u(disp), clsidUtf8, w2u(dllPath)});
+                    }
                 }
-                list.push_back(AsioDriverDesc{w2u(disp), w2u(clsidBuf)});
             }
             RegCloseKey(hSub);
         }
         subKeyLen = 256;
     }
     RegCloseKey(hAsio);
+
+    std::sort(list.begin(), list.end(), [](const AsioDriverDesc& a, const AsioDriverDesc& b) {
+        return toLowerAscii(a.name) < toLowerAscii(b.name);
+    });
     return list;
 }
 
-bool AsioHost::openAndStart(const std::string& clsidStr, void* hwnd, double sampleRate, AsioProcessCallback cb, std::string& errOut) {
+bool AsioHost::openAndStart(const std::string& clsidStr, void* hwnd, double sampleRate,
+                            AsioProcessCallback cb, std::string& errOut,
+                            AsioResetCallback onReset) {
     stopAndClose();
+    errOut.clear();
 
     CLSID clsid{};
     std::wstring wClsid = u2w(clsidStr);
@@ -327,90 +516,169 @@ bool AsioHost::openAndStart(const std::string& clsidStr, void* hwnd, double samp
         return false;
     }
 
-    IASIO* drv = nullptr;
-    HRESULT hr = CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, clsid, reinterpret_cast<void**>(&drv));
-    if (FAILED(hr) || !drv) {
-        errOut = "Could not load ASIO COM driver (CoCreateInstance failed)";
+    std::wstring dllPath = lookupClsidInprocDll(wClsid);
+    if (dllPath.empty() || !isValidAsioDllForArch(dllPath)) {
+        errOut = "ASIO driver DLL is missing or not 64-bit (x64)";
         return false;
     }
 
-    if (!drv->init(hwnd)) {
-        char msg[256]{};
-        drv->getErrorMessage(msg);
-        errOut = msg[0] ? std::string(msg) : "ASIO driver init() failed";
-        drv->Release();
+    IASIO_C* drv = nullptr;
+    HRESULT hr = E_FAIL;
+    if (!safeCallDriver([&] {
+            hr = CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, clsid, reinterpret_cast<void**>(&drv));
+        }) || FAILED(hr) || !isValidVtbl(drv)) {
+        errOut = "Could not create ASIO COM driver instance (CoCreateInstance failed)";
+        if (drv && drv->lpVtbl && drv->lpVtbl->Release) {
+            safeCallDriver([&] { drv->lpVtbl->Release(drv); });
+        }
         return false;
     }
 
-    char nameBuf[64]{};
-    drv->getDriverName(nameBuf);
+    ASIOBool initOk = 0;
+    char errMsg[512]{};
+    bool noCrash = safeCallDriver([&] {
+        initOk = drv->lpVtbl->init(drv, hwnd);
+        if (!initOk) {
+            drv->lpVtbl->getErrorMessage(drv, errMsg);
+        }
+    });
+    if (!noCrash || !initOk) {
+        errOut = errMsg[0] ? std::string(errMsg) : "ASIO driver init() failed (is the audio device connected?)";
+        safeCallDriver([&] { drv->lpVtbl->Release(drv); });
+        return false;
+    }
 
+    char nameBuf[256]{};
     long totIn = 0, totOut = 0;
-    if (drv->getChannels(&totIn, &totOut) != ASE_OK || totOut < 1) {
-        errOut = "ASIO driver reported no output channels";
-        drv->Release();
+    ASIOError chErr = -1;
+    noCrash = safeCallDriver([&] {
+        drv->lpVtbl->getDriverName(drv, nameBuf);
+        chErr = drv->lpVtbl->getChannels(drv, &totIn, &totOut);
+    });
+    if (!noCrash || chErr != ASE_OK || totOut < 1) {
+        errOut = "ASIO driver reported no active output channels";
+        safeCallDriver([&] { drv->lpVtbl->Release(drv); });
         return false;
     }
 
-    if (drv->canSampleRate(sampleRate) == ASE_OK) {
-        drv->setSampleRate(sampleRate);
-    }
+    double actualRate = sampleRate;
+    safeCallDriver([&] {
+        if (drv->lpVtbl->canSampleRate(drv, sampleRate) == ASE_OK) {
+            drv->lpVtbl->setSampleRate(drv, sampleRate);
+        }
+        double sr = 0.0;
+        if (drv->lpVtbl->getSampleRate(drv, &sr) == ASE_OK && sr >= 8000.0 && sr <= 384000.0) {
+            actualRate = sr;
+        }
+    });
 
-    long minSz = 64, maxSz = 2048, prefSz = 256, gran = 0;
-    if (drv->getBufferSize(&minSz, &maxSz, &prefSz, &gran) != ASE_OK) {
-        prefSz = 256;
+    long minSz = 64, maxSz = 4096, prefSz = 256, gran = 0;
+    ASIOError bsErr = -1;
+    safeCallDriver([&] {
+        bsErr = drv->lpVtbl->getBufferSize(drv, &minSz, &maxSz, &prefSz, &gran);
+    });
+    if (bsErr != ASE_OK || minSz <= 0 || maxSz < minSz) {
+        minSz = 64; maxSz = 4096; prefSz = 256;
     }
-    int bufSz = static_cast<int>(std::clamp<long>(prefSz > 0 ? prefSz : 256, 32, 4096));
+    long chosenSz = (prefSz >= minSz && prefSz <= maxSz) ? prefSz : std::clamp<long>(256, minSz, maxSz);
+    if (chosenSz <= 0) chosenSz = 256;
+    if (chosenSz > 16384) chosenSz = 16384;
+    const int bufSz = static_cast<int>(chosenSz);
 
-    int useIn = static_cast<int>(std::min<long>(totIn, 2));
-    int useOut = static_cast<int>(std::min<long>(totOut, 2));
+    const int maxOut = static_cast<int>(std::min<long>(totOut, 2));
+    const int maxIn  = static_cast<int>(std::min<long>(totIn, 2));
+
+    // Try duplex first (if driver has inputs), then automatically fall back to output-only!
+    int attempts[2][2] = {
+        { maxIn, maxOut },
+        { 0,     maxOut }
+    };
+    int numAttempts = (maxIn > 0) ? 2 : 1;
+
+    bool created = false;
+    int finalIn = 0;
+    int finalOut = maxOut;
 
     impl_->driver = drv;
-    impl_->bufSize = bufSz;
-    impl_->nIn = useIn;
-    impl_->nOut = useOut;
     impl_->processCb = std::move(cb);
-    impl_->bufInfos.resize(useIn + useOut);
-    impl_->chTypes.resize(useIn + useOut);
-    impl_->tmpIn.assign(static_cast<size_t>(bufSz) * std::max(1, useIn), 0.f);
-    impl_->tmpOut.assign(static_cast<size_t>(bufSz) * 2, 0.f);
-
-    for (int i = 0; i < useIn; ++i) {
-        impl_->bufInfos[i].isInput = 1;
-        impl_->bufInfos[i].channelNum = i;
-        impl_->bufInfos[i].buffers[0] = impl_->bufInfos[i].buffers[1] = nullptr;
-    }
-    for (int o = 0; o < useOut; ++o) {
-        impl_->bufInfos[useIn + o].isInput = 0;
-        impl_->bufInfos[useIn + o].channelNum = o;
-        impl_->bufInfos[useIn + o].buffers[0] = impl_->bufInfos[useIn + o].buffers[1] = nullptr;
-    }
-
+    impl_->resetCb = std::move(onReset);
     impl_->callbacks.bufferSwitch = &Impl::cbBufferSwitch;
     impl_->callbacks.sampleRateDidChange = &Impl::cbSampleRateDidChange;
     impl_->callbacks.asioMessage = &Impl::cbAsioMessage;
     impl_->callbacks.bufferSwitchTimeInfo = &Impl::cbBufferSwitchTimeInfo;
+    impl_->callbackEnabled.store(false, std::memory_order_release);
 
-    Impl::s_active = impl_;
-    if (drv->createBuffers(impl_->bufInfos.data(), useIn + useOut, bufSz, &impl_->callbacks) != ASE_OK) {
-        errOut = "ASIO createBuffers() failed";
-        Impl::s_active = nullptr;
+    for (int a = 0; a < numAttempts && !created; ++a) {
+        int useIn  = attempts[a][0];
+        int useOut = attempts[a][1];
+        int totalCh = useIn + useOut;
+
+        impl_->bufSize = bufSz;
+        impl_->nIn = useIn;
+        impl_->nOut = useOut;
+        impl_->bufInfos.assign(static_cast<size_t>(totalCh), ASIOBufferInfo{});
+        impl_->chTypes.assign(static_cast<size_t>(totalCh), ASIOSTInt32LSB);
+        impl_->tmpIn.assign(static_cast<size_t>(bufSz) * std::max(1, useIn), 0.f);
+        impl_->tmpOut.assign(static_cast<size_t>(bufSz) * 2, 0.f);
+
+        for (int i = 0; i < useIn; ++i) {
+            impl_->bufInfos[i].isInput = 1;
+            impl_->bufInfos[i].channelNum = i;
+            impl_->bufInfos[i].buffers[0] = nullptr;
+            impl_->bufInfos[i].buffers[1] = nullptr;
+        }
+        for (int o = 0; o < useOut; ++o) {
+            impl_->bufInfos[useIn + o].isInput = 0;
+            impl_->bufInfos[useIn + o].channelNum = o;
+            impl_->bufInfos[useIn + o].buffers[0] = nullptr;
+            impl_->bufInfos[useIn + o].buffers[1] = nullptr;
+        }
+
+        Impl::s_active.store(impl_, std::memory_order_release);
+        ASIOError cbErr = -1;
+        noCrash = safeCallDriver([&] {
+            cbErr = drv->lpVtbl->createBuffers(drv, impl_->bufInfos.data(), totalCh, bufSz, &impl_->callbacks);
+        });
+        if (noCrash && cbErr == ASE_OK) {
+            created = true;
+            finalIn = useIn;
+            finalOut = useOut;
+            impl_->buffersCreated = true;
+        } else {
+            Impl::s_active.store(nullptr, std::memory_order_release);
+        }
+    }
+
+    if (!created) {
+        errOut = "ASIO createBuffers() failed (driver may be in use by another app or sample rate mismatch)";
         impl_->driver = nullptr;
-        drv->Release();
+        impl_->processCb = nullptr;
+        impl_->resetCb = nullptr;
+        safeCallDriver([&] { drv->lpVtbl->Release(drv); });
         return false;
     }
-    impl_->buffersCreated = true;
 
-    for (int i = 0; i < useIn + useOut; ++i) {
-        ASIOChannelInfo ci{};
-        ci.channel = impl_->bufInfos[i].channelNum;
-        ci.isInput = impl_->bufInfos[i].isInput;
-        drv->getChannelInfo(&ci);
-        impl_->chTypes[i] = ci.type;
-    }
-    impl_->postOutput = (drv->outputReady() == ASE_OK);
+    // Query channel sample types while callbacks are still muted
+    safeCallDriver([&] {
+        for (int i = 0; i < finalIn + finalOut; ++i) {
+            ASIOChannelInfo ci{};
+            ci.channel = impl_->bufInfos[i].channelNum;
+            ci.isInput = impl_->bufInfos[i].isInput;
+            if (drv->lpVtbl->getChannelInfo(drv, &ci) == ASE_OK) {
+                impl_->chTypes[i] = ci.type;
+            }
+        }
+        impl_->postOutput = (drv->lpVtbl->outputReady && drv->lpVtbl->outputReady(drv) == ASE_OK);
+    });
 
-    if (drv->start() != ASE_OK) {
+    // Arm audio callback right before starting the driver stream
+    impl_->callbackEnabled.store(true, std::memory_order_release);
+
+    ASIOError startErr = -1;
+    noCrash = safeCallDriver([&] {
+        startErr = drv->lpVtbl->start(drv);
+    });
+    if (!noCrash || startErr != ASE_OK) {
         errOut = "ASIO start() failed";
         stopAndClose();
         return false;
@@ -418,32 +686,67 @@ bool AsioHost::openAndStart(const std::string& clsidStr, void* hwnd, double samp
 
     running_ = true;
     activeName_ = nameBuf[0] ? std::string(nameBuf) : "ASIO Driver";
+    activeClsid_ = clsidStr;
     bufferSize_ = bufSz;
-    activeInputs_ = useIn;
-    activeOutputs_ = useOut;
+    activeInputs_ = finalIn;
+    activeOutputs_ = finalOut;
+    activeSampleRate_ = actualRate;
     return true;
 }
 
 void AsioHost::stopAndClose() {
-    if (!impl_ || !impl_->driver) return;
-    if (running_) {
-        impl_->driver->stop();
-        running_ = false;
+    if (!impl_) return;
+
+    // 1. Immediately mute any realtime audio callbacks
+    impl_->callbackEnabled.store(false, std::memory_order_release);
+
+    // 2. Wait for any in-flight bufferSwitch callback to exit cleanly
+    {
+        std::lock_guard<std::mutex> lock(impl_->cbMutex);
     }
-    if (impl_->buffersCreated) {
-        impl_->driver->disposeBuffers();
-        impl_->buffersCreated = false;
+
+    IASIO_C* drv = impl_->driver;
+    if (drv && drv->lpVtbl) {
+        if (running_ && drv->lpVtbl->stop) {
+            safeCallDriver([&] { drv->lpVtbl->stop(drv); });
+            running_ = false;
+            Sleep(25);
+        }
+        if (impl_->buffersCreated && drv->lpVtbl->disposeBuffers) {
+            safeCallDriver([&] { drv->lpVtbl->disposeBuffers(drv); });
+            impl_->buffersCreated = false;
+            Sleep(15);
+        }
+        Impl::s_active.store(nullptr, std::memory_order_release);
+        if (drv->lpVtbl->Release) {
+            safeCallDriver([&] { drv->lpVtbl->Release(drv); });
+        }
+    } else {
+        Impl::s_active.store(nullptr, std::memory_order_release);
     }
-    Impl::s_active = nullptr;
-    impl_->driver->Release();
+
+    running_ = false;
+    impl_->buffersCreated = false;
+    impl_->postOutput = false;
     impl_->driver = nullptr;
+    impl_->processCb = nullptr;
+    impl_->resetCb = nullptr;
+    impl_->bufInfos.clear();
+    impl_->chTypes.clear();
+    impl_->tmpIn.clear();
+    impl_->tmpOut.clear();
     activeName_.clear();
-    bufferSize_ = activeInputs_ = activeOutputs_ = 0;
+    activeClsid_.clear();
+    bufferSize_ = 0;
+    activeInputs_ = 0;
+    activeOutputs_ = 0;
+    activeSampleRate_ = 44100.0;
 }
 
 void AsioHost::openControlPanel() {
-    if (impl_ && impl_->driver) {
-        impl_->driver->controlPanel();
+    if (impl_ && impl_->driver && impl_->driver->lpVtbl && impl_->driver->lpVtbl->controlPanel) {
+        IASIO_C* drv = impl_->driver;
+        safeCallDriver([&] { drv->lpVtbl->controlPanel(drv); });
     }
 }
 
