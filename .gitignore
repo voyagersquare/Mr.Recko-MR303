@@ -8,3 +8,4 @@ mr303_data/
 *.pdb
 *.user
 .DS_Store
+__pycache__/
