@@ -609,12 +609,24 @@ void showFavoritesPopupMenu(SampleBrowserState& st) {
     GetWindowRect(st.btnFavorites, &br);
     HMENU hMenu = CreatePopupMenu();
 
-    constexpr UINT kBaseJump = 1000;
-    constexpr UINT kBaseRem  = 2000;
-    constexpr UINT kAddCurr  = 3001;
+    constexpr UINT kBaseJump  = 1000;
+    constexpr UINT kBaseRem   = 2000;
+    constexpr UINT kAddCurr   = 3001;
+    constexpr UINT kMr303Samp = 3002;
+
+    // Pinned quick jump to the user's dedicated Documents\Mr. Recko MR303\Samples folder
+    fs::path mr303SamplesDir;
+    std::wstring docs = getKnownFolderW(CSIDL_PERSONAL);
+    if (!docs.empty()) {
+        mr303SamplesDir = fs::path(docs) / L"Mr. Recko MR303" / L"Samples";
+        std::error_code ec;
+        fs::create_directories(mr303SamplesDir, ec);
+        AppendMenuW(hMenu, MF_STRING, kMr303Samp, L"★  Mr. Recko MR303 Samples  (Documents)");
+        AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+    }
 
     if (st.favorites.empty()) {
-        AppendMenuW(hMenu, MF_STRING | MF_GRAYED, 0, L"(No favorite folders yet — right-click a folder to add)");
+        AppendMenuW(hMenu, MF_STRING | MF_GRAYED, 0, L"(No custom favorite folders yet — right-click a folder to add)");
     } else {
         for (size_t i = 0; i < st.favorites.size() && i < 64; ++i) {
             fs::path fp(st.favorites[i]);
@@ -646,7 +658,10 @@ void showFavoritesPopupMenu(SampleBrowserState& st) {
                               br.left, br.bottom + 2, 0, st.hwnd, nullptr);
     DestroyMenu(hMenu);
 
-    if (cmd == kAddCurr) {
+    if (cmd == kMr303Samp && !mr303SamplesDir.empty()) {
+        st.currentDir = mr303SamplesDir;
+        populateFileList(st);
+    } else if (cmd == kAddCurr) {
         if (curFav) removeFavoriteFolder(st.favorites, st.currentDir);
         else addFavoriteFolder(st.favorites, st.currentDir);
         populateFileList(st);

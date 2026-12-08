@@ -89,11 +89,16 @@ public:
     void setSmartMediaDir(const std::string& dirPath);
     bool importCardFolderWavs(int destBank0to3);
 
+    // Dedicated user Samples folder (Documents\Mr. Recko MR303\Samples) where all used samples are auto-copied
+    void setUserSamplesDir(const std::string& dirPath);
+    std::string userSamplesDir() const { return userSamplesDir_; }
+
     // Save/Load complete machine state to/from folder or single .mr303 project file
     bool saveStateToDir(const std::string& dirPath);
     bool loadStateFromDir(const std::string& dirPath);
     bool saveProjectToFile(const std::string& filePath);
     bool loadProjectFromFile(const std::string& filePath);
+    bool hasUnsavedProjectChanges() const;
 
     // MIDI Input (called from WinMM MIDI callback thread)
     void onMidiShortMessage(uint8_t status, uint8_t data1, uint8_t data2);
@@ -210,6 +215,11 @@ private:
     bool cardWriteProtect_ = false;
     bool unlimitedMemory_ = false;
     std::string smartMediaDir_;
+    std::string userSamplesDir_;
+    std::array<bool, kTotalPads> padArchivedInSamplesDir_{};
+    uint64_t savedProjectHash_ = 0;
+    bool hasAnyProjectDataLocked() const;
+    uint64_t computeProjectStateHashLocked() const;
 
     std::array<SampleSlot, kTotalPads> samples_{};
     std::array<PatternSlot, kTotalPads> patterns_{};

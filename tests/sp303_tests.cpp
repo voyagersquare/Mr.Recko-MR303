@@ -473,6 +473,82 @@ int main() {
         fs::remove(projFsPath);
     }
 
-    std::cout << "\nALL RECKO MR. MR303 DSP, SYNC, TEMPO, MARK, AUDITION, SONG ARRANGER, PROJECTS & UI TESTS PASSED!\n";
+    // 13. Automatic Sample Archiving into Dedicated User Samples Folder (Documents\Mr. Recko MR303\Samples)
+    {
+        fs::path mockDocs = tmpDir / "mr303_mock_docs";
+        fs::path mockSamplesDir = mockDocs / "Samples";
+        fs::path mockSrcDir = tmpDir / "mr303_mock_src";
+        fs::remove_all(mockDocs);
+        fs::remove_all(mockSrcDir);
+        fs::create_directories(mockSrcDir);
+
+        auto toUtf8Str = [](const fs::path& p) {
+            auto u8 = p.u8string();
+            return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+        };
+
+        // Create a sample WAV outside the Samples folder with Croatian Unicode characters
+        fs::path extSample = mockSrcDir / std::u8string(u8"bubanj_\u010D\u0107.wav");
+        {
+            SampleSlot s;
+            s.hasData = true;
+            s.isStereo = false;
+            s.sampleRate = 44100;
+            s.left.assign(4410, 0.25f);
+            s.startFrame = 0; s.endFrame = 4410;
+            exportSlotToWav(toUtf8Str(extSample), s, false);
+        }
+
+        SP303Machine archSp;
+        archSp.powerOn(true);
+        archSp.setUserSamplesDir(toUtf8Str(mockSamplesDir));
+        check(archSp.loadAudioToPad(0, 0, toUtf8Str(extSample)), "Loaded external sample to Pad A1");
+
+        fs::path copiedSample = mockSamplesDir / std::u8string(u8"bubanj_\u010D\u0107.wav");
+        check(fs::exists(copiedSample) && fs::file_size(copiedSample) == fs::file_size(extSample),
+              "loadAudioToPad automatically copies used sample into Documents\\Mr. Recko MR303\\Samples");
+
+        // Loading the exact same sample again must NOT create a duplicate _2 copy
+        check(archSp.loadAudioToPad(0, 1, toUtf8Str(extSample)), "Loaded same sample to Pad A2");
+        fs::path dupSample = mockSamplesDir / std::u8string(u8"bubanj_\u010D\u0107_2.wav");
+        check(!fs::exists(dupSample), "Identical sample is deduplicated without creating redundant _2 copy");
+
+        // Save a project containing a newly created pad (unarchived) -> auto-exports WAV to Samples!
+        archSp.resetFactoryData();
+        fs::path mockProj = mockDocs / "Projects" / "TestBeat.mr303";
+        check(archSp.saveProjectToFile(toUtf8Str(mockProj)), "Saved project into mock Documents\\Mr. Recko MR303\\Projects");
+        check(fs::exists(mockSamplesDir / "TestBeat_Pad_A1.wav"),
+              "saveProjectToFile archives unarchived internal/recorded pads into Samples folder");
+
+        fs::remove_all(mockDocs);
+        fs::remove_all(mockSrcDir);
+    }
+
+    // 14. Unsaved Project Prompt State Tracking (hasUnsavedProjectChanges)
+    {
+        SP303Machine dirtySp;
+        dirtySp.powerOn(true);
+        check(!dirtySp.hasUnsavedProjectChanges(), "Fresh empty machine reports no unsaved changes on exit");
+        dirtySp.resetFactoryData();
+        check(dirtySp.hasUnsavedProjectChanges(), "Loaded pads/patterns without Save Project As report unsaved changes");
+
+        fs::path tmpProj = tmpDir / "dirty_check.mr303";
+        auto u8 = tmpProj.u8string();
+        std::string tmpProjUtf8(reinterpret_cast<const char*>(u8.data()), u8.size());
+        check(dirtySp.saveProjectToFile(tmpProjUtf8), "Save project clears unsaved flag");
+        check(!dirtySp.hasUnsavedProjectChanges(), "Saved project reports clean (no prompt on exit)");
+
+        dirtySp.setSongStep(0, 0);
+        check(dirtySp.hasUnsavedProjectChanges(), "Editing Song Arranger after Save marks project dirty again");
+
+        check(dirtySp.loadProjectFromFile(tmpProjUtf8), "Reloading saved project marks state clean");
+        check(!dirtySp.hasUnsavedProjectChanges(), "Freshly opened project reports clean until edited");
+
+        dirtySp.clearAllData();
+        check(!dirtySp.hasUnsavedProjectChanges(), "Cleared empty project reports no unsaved changes");
+        fs::remove(tmpProj);
+    }
+
+    std::cout << "\nALL RECKO MR. MR303 DSP, SYNC, TEMPO, MARK, AUDITION, SONG ARRANGER, PROJECTS, AUTO-SAMPLES & EXIT-PROMPT TESTS PASSED!\n";
     return 0;
 }

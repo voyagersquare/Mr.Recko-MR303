@@ -5,7 +5,7 @@ Unicode True
 !include "x64.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "1.6.0"
+  !define APP_VERSION "1.7.0"
 !endif
 !ifndef EXE_PATH
   !define EXE_PATH "../dist/MrRecko-MR303.exe"
@@ -46,7 +46,7 @@ VIAddVersionKey "LegalCopyright"  "© Recko"
 !define MUI_ICON   "${ICO_PATH}"
 !define MUI_UNICON "${ICO_PATH}"
 !define MUI_WELCOMEPAGE_TITLE "Welcome to ${APP_FULL_NAME} Setup"
-!define MUI_WELCOMEPAGE_TEXT "This wizard will install ${APP_FULL_NAME} (v${APP_VERSION}) on your Windows 11 PC.$\r$\n$\r$\n• Standalone 64-bit Phrase Sampler (zero external DLL dependencies)$\r$\n• ASIO 2.x, WASAPI & PC Loopback Recording + Universal MIDI Support$\r$\n• Sample Browser with Auto-Preview & Live Waveform + Precision MARK$\r$\n• 256-Step Song Arranger with WAV & 320 kbps MP3 Export$\r$\n$\r$\nClick Next to continue."
+!define MUI_WELCOMEPAGE_TEXT "This wizard will install ${APP_FULL_NAME} (v${APP_VERSION}) on your Windows 11 PC.$\r$\n$\r$\n• Standalone 64-bit Phrase Sampler (zero external DLL dependencies)$\r$\n• Dedicated My Documents\Mr. Recko MR303\ folder (Projects, auto-copied Samples & Exports)$\r$\n• ASIO 2.x, WASAPI & PC Loopback Recording + Universal MIDI Support$\r$\n• Sample Browser with Auto-Preview, Waveform & Favorites + Precision MARK$\r$\n• 256-Step Song Arranger with WAV & 320 kbps MP3 Export$\r$\n$\r$\nClick Next to continue."
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "Launch ${APP_NAME}"
 
@@ -99,6 +99,14 @@ Section "Mr. Recko MR303 Application (Required)" SecMain
   WriteRegDWORD HKLM "${UNINST_KEY}" "EstimatedSize"   10240
 SectionEnd
 
+Section "My Documents Workspace (Projects & Samples)" SecDocsWorkspace
+  SetShellVarContext current
+  CreateDirectory "$DOCUMENTS\${APP_NAME}"
+  CreateDirectory "$DOCUMENTS\${APP_NAME}\Projects"
+  CreateDirectory "$DOCUMENTS\${APP_NAME}\Samples"
+  CreateDirectory "$DOCUMENTS\${APP_NAME}\Exports"
+SectionEnd
+
 Section "Desktop Shortcut ([R] RECKO Icon)" SecDesktop
   SetShellVarContext all
   CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_ICON_FILE}" 0
@@ -106,6 +114,7 @@ SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} "Installs ${APP_FULL_NAME} standalone 64-bit sampler, Start Menu shortcuts, and Windows 11 uninstaller."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecDocsWorkspace} "Creates My Documents\${APP_NAME}\ with Projects, Samples (auto-copied used samples), and Exports subfolders. Preserved on uninstall."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "Creates a Desktop shortcut with the [R] RECKO icon."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 

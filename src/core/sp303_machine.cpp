@@ -33,11 +33,74 @@ fs::path utf8ToFsPath(const std::string& utf8) {
     if (sz > 1) MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, ws.data(), sz);
     return fs::path(ws);
 }
+std::string fsPathToUtf8(const fs::path& p) {
+    auto u8 = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
 #else
 fs::path utf8ToFsPath(const std::string& utf8) {
     return fs::path(utf8);
 }
+std::string fsPathToUtf8(const fs::path& p) {
+    return p.string();
+}
 #endif
+
+void copyFileToUserSamplesDir(const std::string& srcUtf8, const std::string& userSamplesDirUtf8) {
+    if (srcUtf8.empty() || userSamplesDirUtf8.empty()) return;
+    std::error_code ec;
+    fs::path src = utf8ToFsPath(srcUtf8);
+    if (!fs::is_regular_file(src, ec)) return;
+
+    fs::path dstDir = utf8ToFsPath(userSamplesDirUtf8);
+    fs::create_directories(dstDir, ec);
+    if (ec) return;
+
+    fs::path canonSrc = fs::weakly_canonical(src, ec);
+    fs::path canonDir = fs::weakly_canonical(dstDir, ec);
+    if (!ec) {
+        // If source file is already located inside the user's Samples folder, don't duplicate it!
+        fs::path srcParent = canonSrc.parent_path();
+#ifdef _WIN32
+        std::wstring a = srcParent.wstring();
+        std::wstring b = canonDir.wstring();
+        std::transform(a.begin(), a.end(), a.begin(), [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+        std::transform(b.begin(), b.end(), b.begin(), [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+        if (a == b) return;
+#else
+        if (srcParent == canonDir) return;
+#endif
+    }
+
+    fs::path fname = src.filename();
+    if (fname.empty()) return;
+    fs::path dst = dstDir / fname;
+
+    auto srcSize = fs::file_size(src, ec);
+    if (ec) srcSize = 0;
+
+    if (fs::exists(dst, ec)) {
+        auto dstSize = fs::file_size(dst, ec);
+        if (!ec && dstSize == srcSize && srcSize > 0) {
+            return; // Identical filename & size already archived in Samples\ -> skip redundant copy
+        }
+        // Different sample with the same filename -> append _2, _3, ... so nothing is overwritten
+        fs::path stem = src.stem();
+        fs::path ext  = src.extension();
+        for (int n = 2; n <= 999; ++n) {
+            fs::path cand = dstDir / (stem.native() + fs::path("_" + std::to_string(n)).native() + ext.native());
+            if (!fs::exists(cand, ec)) {
+                dst = cand;
+                break;
+            }
+            auto candSize = fs::file_size(cand, ec);
+            if (!ec && candSize == srcSize && srcSize > 0) {
+                return;
+            }
+        }
+    }
+    fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
+}
 constexpr float kTwoPi = 6.28318530717958647692f;
 
 // Exact SP-303 Pattern BPM knob discretization (manual p. 43 & 45):
@@ -114,6 +177,7 @@ SP303Machine::SP303Machine() {
     for (auto& p : patterns_) p.clear();
     currentPad_ = 0;
     powerOn(false);
+    savedProjectHash_ = computeProjectStateHashLocked();
 }
 
 void SP303Machine::initDefaultFxKnobs() {
@@ -236,6 +300,7 @@ void SP303Machine::clearAllData() {
     fx_.reset();
     for (auto& s : samples_) s.clear();
     for (auto& p : patterns_) p.clear();
+    padArchivedInSamplesDir_.fill(false);
     songSteps_.fill(-1);
     songPlaying_ = false;
     songCurrentStep_ = -1;
@@ -247,6 +312,7 @@ void SP303Machine::clearAllData() {
     playingPatternIdx_ = -1;
     patternSelectMode_ = false;
     mode_ = MachineMode::Normal;
+    savedProjectHash_ = computeProjectStateHashLocked();
     showTempDisplay("CLr", 1.0);
 }
 
@@ -255,6 +321,7 @@ void SP303Machine::resetFactoryData() {
     voices_.stopAll();
     for (auto& s : samples_) s.clear();
     for (auto& p : patterns_) p.clear();
+    padArchivedInSamplesDir_.fill(false);
     populateFactoryBankA(samples_, patterns_);
     currentPad_ = 0;
     samples_[0].fxAssign = true;
@@ -451,6 +518,7 @@ void SP303Machine::finishSampling(bool autoPlay) {
     int targetPad = recTargetPad_;
     SampleSlot& dst = samples_[targetPad];
     dst.clear();
+    padArchivedInSamplesDir_[targetPad] = false;
     if (!recBufL_.empty()) {
         dst.hasData = true;
         dst.grade = recGrade_;
@@ -2393,24 +2461,33 @@ bool SP303Machine::setPadStartEnd(int bank0to3, int pad0to7, int startFrame, int
 
 // ---- Host Convenience & SmartMedia Persistence ----
 bool SP303Machine::loadAudioToPad(int bank0to3, int pad0to7, const std::string& filePath) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (bank0to3 < 0 || bank0to3 >= 4 || pad0to7 < 0 || pad0to7 >= 8) return false;
-    if (bank0to3 >= 2 && !cardInserted_) return false;
-    int idx = bank0to3 * 8 + pad0to7;
-    if (checkWriteProtected(bank0to3 >= 2)) return false;
+    std::string samplesDirCopy;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (bank0to3 < 0 || bank0to3 >= 4 || pad0to7 < 0 || pad0to7 >= 8) return false;
+        if (bank0to3 >= 2 && !cardInserted_) return false;
+        int idx = bank0to3 * 8 + pad0to7;
+        if (checkWriteProtected(bank0to3 >= 2)) return false;
 
-    SampleSlot tmp;
-    if (!loadAudioFileToSlot(filePath, tmp, recGrade_, false)) {
-        showTempDisplay("Err", 1.5);
-        return false;
+        SampleSlot tmp;
+        if (!loadAudioFileToSlot(filePath, tmp, recGrade_, false)) {
+            showTempDisplay("Err", 1.5);
+            return false;
+        }
+        voices_.stopPad(idx);
+        samples_[idx] = std::move(tmp);
+        padArchivedInSamplesDir_[idx] = !userSamplesDir_.empty();
+        activeSampleBank_ = bank0to3;
+        currentPad_ = idx;
+        samplesDirCopy = userSamplesDir_;
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "%3d", static_cast<int>(std::round(samples_[idx].originalBpm)));
+        showTempDisplay(buf, 1.3);
     }
-    voices_.stopPad(idx);
-    samples_[idx] = std::move(tmp);
-    activeSampleBank_ = bank0to3;
-    currentPad_ = idx;
-    char buf[8];
-    std::snprintf(buf, sizeof(buf), "%3d", static_cast<int>(std::round(samples_[idx].originalBpm)));
-    showTempDisplay(buf, 1.3);
+    // Copy outside mutex so audio callback is never blocked by file copying!
+    if (!samplesDirCopy.empty()) {
+        copyFileToUserSamplesDir(filePath, samplesDirCopy);
+    }
     return true;
 }
 
@@ -2434,98 +2511,153 @@ void SP303Machine::setSmartMediaDir(const std::string& dirPath) {
     smartMediaDir_ = dirPath;
     if (!dirPath.empty()) {
         std::error_code ec;
-        fs::create_directories(dirPath, ec);
+        fs::create_directories(utf8ToFsPath(dirPath), ec);
+    }
+}
+
+void SP303Machine::setUserSamplesDir(const std::string& dirPath) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    userSamplesDir_ = dirPath;
+    if (!dirPath.empty()) {
+        std::error_code ec;
+        fs::create_directories(utf8ToFsPath(dirPath), ec);
     }
 }
 
 bool SP303Machine::importCardFolderWavs(int destBank0to3) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (smartMediaDir_.empty() || destBank0to3 < 0 || destBank0to3 > 3) return false;
+    std::vector<std::string> importedFiles;
+    std::string samplesDirCopy;
     bool any = false;
-    for (int p = 0; p < 8; ++p) {
-        char fnW[32], fnA[32];
-        std::snprintf(fnW, sizeof(fnW), "SMPL%04d.WAV", p + 1);
-        std::snprintf(fnA, sizeof(fnA), "SMPL%04d.AIF", p + 1);
-        fs::path pW = fs::path(smartMediaDir_) / fnW;
-        fs::path pA = fs::path(smartMediaDir_) / fnA;
-        fs::path chosen = fs::exists(pW) ? pW : (fs::exists(pA) ? pA : fs::path{});
-        if (!chosen.empty()) {
-            SampleSlot tmp;
-            if (loadAudioFileToSlot(chosen.string(), tmp, SamplingGrade::Standard, false)) {
-                samples_[destBank0to3 * 8 + p] = std::move(tmp);
-                any = true;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (smartMediaDir_.empty() || destBank0to3 < 0 || destBank0to3 > 3) return false;
+        samplesDirCopy = userSamplesDir_;
+        for (int p = 0; p < 8; ++p) {
+            char fnW[32], fnA[32];
+            std::snprintf(fnW, sizeof(fnW), "SMPL%04d.WAV", p + 1);
+            std::snprintf(fnA, sizeof(fnA), "SMPL%04d.AIF", p + 1);
+            fs::path pW = utf8ToFsPath(smartMediaDir_) / fnW;
+            fs::path pA = utf8ToFsPath(smartMediaDir_) / fnA;
+            fs::path chosen = fs::exists(pW) ? pW : (fs::exists(pA) ? pA : fs::path{});
+            if (!chosen.empty()) {
+                std::string chosenUtf8 = fsPathToUtf8(chosen);
+                SampleSlot tmp;
+                if (loadAudioFileToSlot(chosenUtf8, tmp, SamplingGrade::Standard, false)) {
+                    samples_[destBank0to3 * 8 + p] = std::move(tmp);
+                    padArchivedInSamplesDir_[destBank0to3 * 8 + p] = !userSamplesDir_.empty();
+                    importedFiles.push_back(std::move(chosenUtf8));
+                    any = true;
+                }
             }
         }
+        if (any) {
+            activeSampleBank_ = destBank0to3;
+            startBusyAnimation(0.45, MachineMode::Normal);
+        }
     }
-    if (any) {
-        activeSampleBank_ = destBank0to3;
-        startBusyAnimation(0.45, MachineMode::Normal);
+    if (!samplesDirCopy.empty()) {
+        for (const auto& srcF : importedFiles) {
+            copyFileToUserSamplesDir(srcF, samplesDirCopy);
+        }
     }
     return any;
 }
 
 bool SP303Machine::saveProjectToFile(const std::string& filePath) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    fs::path fp = utf8ToFsPath(filePath);
-    if (fp.has_parent_path()) {
+    std::vector<std::pair<std::string, SampleSlot>> unarchivedPads;
+    std::string samplesDirCopy;
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        fs::path fp = utf8ToFsPath(filePath);
+        if (fp.has_parent_path()) {
+            std::error_code ec;
+            fs::create_directories(fp.parent_path(), ec);
+        }
+        std::ofstream f(fp, std::ios::binary);
+        if (!f) return false;
+
+        const uint32_t magic = 0x3330334Du; // "M303"
+        const uint32_t ver = 2;
+        f.write(reinterpret_cast<const char*>(&magic), 4);
+        f.write(reinterpret_cast<const char*>(&ver), 4);
+        f.write(reinterpret_cast<const char*>(&patternBpm_), sizeof(float));
+        f.write(reinterpret_cast<const char*>(&midiChannel_), sizeof(int));
+        f.write(reinterpret_cast<const char*>(&internalProtect_), sizeof(bool));
+        f.write(reinterpret_cast<const char*>(&cardWriteProtect_), sizeof(bool));
+
+        for (const auto& s : samples_) {
+            f.write(reinterpret_cast<const char*>(&s.hasData), sizeof(bool));
+            if (!s.hasData) continue;
+            f.write(reinterpret_cast<const char*>(&s.isStereo), sizeof(bool));
+            f.write(reinterpret_cast<const char*>(&s.grade), sizeof(SamplingGrade));
+            f.write(reinterpret_cast<const char*>(&s.sampleRate), sizeof(int));
+            f.write(reinterpret_cast<const char*>(&s.gateMode), sizeof(bool));
+            f.write(reinterpret_cast<const char*>(&s.loopMode), sizeof(bool));
+            f.write(reinterpret_cast<const char*>(&s.reverseMode), sizeof(bool));
+            f.write(reinterpret_cast<const char*>(&s.markActive), sizeof(bool));
+            f.write(reinterpret_cast<const char*>(&s.level), sizeof(int));
+            f.write(reinterpret_cast<const char*>(&s.startFrame), sizeof(int));
+            f.write(reinterpret_cast<const char*>(&s.endFrame), sizeof(int));
+            f.write(reinterpret_cast<const char*>(&s.originalBpm), sizeof(float));
+            f.write(reinterpret_cast<const char*>(&s.timeModifyMode), sizeof(int));
+            f.write(reinterpret_cast<const char*>(&s.fxAssign), sizeof(bool));
+            uint32_t nL = static_cast<uint32_t>(s.left.size());
+            uint32_t nR = static_cast<uint32_t>(s.right.size());
+            f.write(reinterpret_cast<const char*>(&nL), 4);
+            f.write(reinterpret_cast<const char*>(&nR), 4);
+            if (nL) f.write(reinterpret_cast<const char*>(s.left.data()), nL * sizeof(float));
+            if (nR) f.write(reinterpret_cast<const char*>(s.right.data()), nR * sizeof(float));
+        }
+        for (const auto& p : patterns_) {
+            f.write(reinterpret_cast<const char*>(&p.hasData), sizeof(bool));
+            if (!p.hasData) continue;
+            f.write(reinterpret_cast<const char*>(&p.lengthMeasures), sizeof(int));
+            uint32_t nE = static_cast<uint32_t>(p.events.size());
+            f.write(reinterpret_cast<const char*>(&nE), 4);
+            if (nE) f.write(reinterpret_cast<const char*>(p.events.data()), nE * sizeof(PatternEvent));
+        }
+        // v2 extension: 256-step Song Arranger + active FX & knobs!
+        f.write(reinterpret_cast<const char*>(&songLoop_), sizeof(bool));
+        f.write(reinterpret_cast<const char*>(songSteps_.data()), kSongMaxSteps);
+        f.write(reinterpret_cast<const char*>(&activeEffect_), sizeof(EffectType));
+        f.write(reinterpret_cast<const char*>(&selectedMfx_), sizeof(int));
+        f.write(reinterpret_cast<const char*>(&fxAllPads_), sizeof(bool));
+        f.write(reinterpret_cast<const char*>(knobs_.data()), knobs_.size() * sizeof(float));
+        for (const auto& fk : fxKnobStore_) {
+            f.write(reinterpret_cast<const char*>(fk.data()), fk.size() * sizeof(float));
+        }
+        ok = f.good();
+        if (ok) {
+            savedProjectHash_ = computeProjectStateHashLocked();
+            showTempDisplay("SAV", 1.0);
+            if (!userSamplesDir_.empty()) {
+                samplesDirCopy = userSamplesDir_;
+                std::string stemUtf8 = fsPathToUtf8(fp.stem());
+                if (stemUtf8.empty()) stemUtf8 = "MR303";
+                static const char kBanks[4] = {'A', 'B', 'C', 'D'};
+                for (int i = 0; i < kTotalPads; ++i) {
+                    if (samples_[i].hasData && !padArchivedInSamplesDir_[i]) {
+                        char padTag[16];
+                        std::snprintf(padTag, sizeof(padTag), "_Pad_%c%d.wav", kBanks[i / 8], (i % 8) + 1);
+                        unarchivedPads.emplace_back(stemUtf8 + padTag, samples_[i]);
+                        padArchivedInSamplesDir_[i] = true;
+                    }
+                }
+            }
+        }
+    }
+    // Export any live-sampled / resampled pads to Documents\Mr. Recko MR303\Samples\ outside mutex!
+    if (ok && !samplesDirCopy.empty() && !unarchivedPads.empty()) {
         std::error_code ec;
-        fs::create_directories(fp.parent_path(), ec);
+        fs::path dstDir = utf8ToFsPath(samplesDirCopy);
+        fs::create_directories(dstDir, ec);
+        for (const auto& item : unarchivedPads) {
+            fs::path outPath = dstDir / utf8ToFsPath(item.first);
+            exportSlotToWav(fsPathToUtf8(outPath), item.second, false);
+        }
     }
-    std::ofstream f(fp, std::ios::binary);
-    if (!f) return false;
-
-    const uint32_t magic = 0x3330334Du; // "M303"
-    const uint32_t ver = 2;
-    f.write(reinterpret_cast<const char*>(&magic), 4);
-    f.write(reinterpret_cast<const char*>(&ver), 4);
-    f.write(reinterpret_cast<const char*>(&patternBpm_), sizeof(float));
-    f.write(reinterpret_cast<const char*>(&midiChannel_), sizeof(int));
-    f.write(reinterpret_cast<const char*>(&internalProtect_), sizeof(bool));
-    f.write(reinterpret_cast<const char*>(&cardWriteProtect_), sizeof(bool));
-
-    for (const auto& s : samples_) {
-        f.write(reinterpret_cast<const char*>(&s.hasData), sizeof(bool));
-        if (!s.hasData) continue;
-        f.write(reinterpret_cast<const char*>(&s.isStereo), sizeof(bool));
-        f.write(reinterpret_cast<const char*>(&s.grade), sizeof(SamplingGrade));
-        f.write(reinterpret_cast<const char*>(&s.sampleRate), sizeof(int));
-        f.write(reinterpret_cast<const char*>(&s.gateMode), sizeof(bool));
-        f.write(reinterpret_cast<const char*>(&s.loopMode), sizeof(bool));
-        f.write(reinterpret_cast<const char*>(&s.reverseMode), sizeof(bool));
-        f.write(reinterpret_cast<const char*>(&s.markActive), sizeof(bool));
-        f.write(reinterpret_cast<const char*>(&s.level), sizeof(int));
-        f.write(reinterpret_cast<const char*>(&s.startFrame), sizeof(int));
-        f.write(reinterpret_cast<const char*>(&s.endFrame), sizeof(int));
-        f.write(reinterpret_cast<const char*>(&s.originalBpm), sizeof(float));
-        f.write(reinterpret_cast<const char*>(&s.timeModifyMode), sizeof(int));
-        f.write(reinterpret_cast<const char*>(&s.fxAssign), sizeof(bool));
-        uint32_t nL = static_cast<uint32_t>(s.left.size());
-        uint32_t nR = static_cast<uint32_t>(s.right.size());
-        f.write(reinterpret_cast<const char*>(&nL), 4);
-        f.write(reinterpret_cast<const char*>(&nR), 4);
-        if (nL) f.write(reinterpret_cast<const char*>(s.left.data()), nL * sizeof(float));
-        if (nR) f.write(reinterpret_cast<const char*>(s.right.data()), nR * sizeof(float));
-    }
-    for (const auto& p : patterns_) {
-        f.write(reinterpret_cast<const char*>(&p.hasData), sizeof(bool));
-        if (!p.hasData) continue;
-        f.write(reinterpret_cast<const char*>(&p.lengthMeasures), sizeof(int));
-        uint32_t nE = static_cast<uint32_t>(p.events.size());
-        f.write(reinterpret_cast<const char*>(&nE), 4);
-        if (nE) f.write(reinterpret_cast<const char*>(p.events.data()), nE * sizeof(PatternEvent));
-    }
-    // v2 extension: 256-step Song Arranger + active FX & knobs!
-    f.write(reinterpret_cast<const char*>(&songLoop_), sizeof(bool));
-    f.write(reinterpret_cast<const char*>(songSteps_.data()), kSongMaxSteps);
-    f.write(reinterpret_cast<const char*>(&activeEffect_), sizeof(EffectType));
-    f.write(reinterpret_cast<const char*>(&selectedMfx_), sizeof(int));
-    f.write(reinterpret_cast<const char*>(&fxAllPads_), sizeof(bool));
-    f.write(reinterpret_cast<const char*>(knobs_.data()), knobs_.size() * sizeof(float));
-    for (const auto& fk : fxKnobStore_) {
-        f.write(reinterpret_cast<const char*>(fk.data()), fk.size() * sizeof(float));
-    }
-    if (f.good()) showTempDisplay("SAV", 1.0);
-    return f.good();
+    return ok;
 }
 
 bool SP303Machine::loadProjectFromFile(const std::string& filePath) {
@@ -2543,6 +2675,7 @@ bool SP303Machine::loadProjectFromFile(const std::string& filePath) {
     songPlaying_ = false;
     songCurrentStep_ = -1;
     songSteps_.fill(-1);
+    padArchivedInSamplesDir_.fill(true);
 
     f.read(reinterpret_cast<char*>(&patternBpm_), sizeof(float));
     f.read(reinterpret_cast<char*>(&midiChannel_), sizeof(int));
@@ -2611,19 +2744,92 @@ bool SP303Machine::loadProjectFromFile(const std::string& filePath) {
         activePatternBank_ = 0;
         currentPad_ = 0;
         mode_ = MachineMode::Normal;
+        savedProjectHash_ = computeProjectStateHashLocked();
         showTempDisplay("Ld ", 1.0);
     }
     return f.good();
 }
 
+bool SP303Machine::hasAnyProjectDataLocked() const {
+    for (const auto& s : samples_) {
+        if (s.hasData && !s.left.empty()) return true;
+    }
+    for (const auto& p : patterns_) {
+        if (p.hasData && !p.events.empty()) return true;
+    }
+    for (auto v : songSteps_) {
+        if (v >= 0) return true;
+    }
+    return false;
+}
+
+uint64_t SP303Machine::computeProjectStateHashLocked() const {
+    uint64_t h = 14695981039346656037ULL;
+    auto mixBytes = [&](const void* ptr, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(ptr);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= b[i];
+            h *= 1099511628211ULL;
+        }
+    };
+    auto mixVal = [&](const auto& v) { mixBytes(&v, sizeof(v)); };
+
+    mixVal(patternBpm_);
+    mixVal(songLoop_);
+    mixBytes(songSteps_.data(), songSteps_.size());
+    mixVal(activeEffect_);
+    mixVal(selectedMfx_);
+    mixVal(fxAllPads_);
+    mixBytes(knobs_.data(), knobs_.size() * sizeof(float));
+
+    for (const auto& s : samples_) {
+        mixVal(s.hasData);
+        if (!s.hasData) continue;
+        mixVal(s.isStereo);
+        mixVal(s.sampleRate);
+        mixVal(s.gateMode);
+        mixVal(s.loopMode);
+        mixVal(s.reverseMode);
+        mixVal(s.markActive);
+        mixVal(s.level);
+        mixVal(s.startFrame);
+        mixVal(s.endFrame);
+        mixVal(s.fxAssign);
+        uint32_t nL = static_cast<uint32_t>(s.left.size());
+        uint32_t nR = static_cast<uint32_t>(s.right.size());
+        mixVal(nL);
+        mixVal(nR);
+        // Fast sparse sample content fingerprint (64 evenly spaced points)
+        if (nL > 0) {
+            size_t step = std::max<size_t>(1, nL / 64);
+            for (size_t i = 0; i < nL; i += step) mixVal(s.left[i]);
+        }
+    }
+    for (const auto& p : patterns_) {
+        mixVal(p.hasData);
+        if (!p.hasData) continue;
+        mixVal(p.lengthMeasures);
+        uint32_t nE = static_cast<uint32_t>(p.events.size());
+        mixVal(nE);
+        for (const auto& ev : p.events) mixVal(ev);
+    }
+    return h;
+}
+
+bool SP303Machine::hasUnsavedProjectChanges() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!hasAnyProjectDataLocked()) return false;
+    return computeProjectStateHashLocked() != savedProjectHash_;
+}
+
 bool SP303Machine::saveStateToDir(const std::string& dirPath) {
     fs::path p = utf8ToFsPath(dirPath) / "mr303_state.bin";
-    return saveProjectToFile(p.string());
+    return saveProjectToFile(fsPathToUtf8(p));
 }
 
 bool SP303Machine::loadStateFromDir(const std::string& dirPath) {
     fs::path p = utf8ToFsPath(dirPath) / "mr303_state.bin";
-    bool ok = loadProjectFromFile(p.string());
+    bool ok = loadProjectFromFile(fsPathToUtf8(p));
     if (ok) {
         // Legacy v1 song sidecar fallback if present
         std::lock_guard<std::mutex> lock(mutex_);

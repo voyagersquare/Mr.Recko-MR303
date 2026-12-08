@@ -69,6 +69,7 @@ enum CmdId : UINT {
     IDM_FILE_SAVE_PROJECT,
     IDM_FILE_SAVE_PROJECT_AS,
     IDM_FILE_SAVE_AS,
+    IDM_FILE_OPEN_DOCS_DIR,
     IDM_FILE_SAVE_STATE,
     IDM_FILE_LOAD_STATE,
     IDM_FILE_RESET_FACTORY,
@@ -209,6 +210,10 @@ struct AppState {
     std::string smartMediaDir;
     std::string midiMapPath;
     std::string recentProjectsPath;
+    std::string userDocsDir;
+    std::string userProjectsDir;
+    std::string userSamplesDir;
+    std::string userExportsDir;
     std::string currentProjectPath;
     std::vector<std::string> recentProjects;
 
@@ -283,6 +288,22 @@ std::string getWritableAppBaseDirUtf8() {
         if (!ec) return wideToUtf8(p.wstring());
     }
     return getExeDirUtf8();
+}
+
+std::string getUserDocumentsWorkspaceDirUtf8() {
+    // Dedicated user workspace in My Documents: Documents\Mr. Recko MR303\{Projects, Samples, Exports}
+    wchar_t docsBuf[MAX_PATH]{};
+    fs::path root;
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, SHGFP_TYPE_CURRENT, docsBuf)) && docsBuf[0]) {
+        root = fs::path(docsBuf) / L"Mr. Recko MR303";
+    } else {
+        root = fs::path(utf8ToWide(getWritableAppBaseDirUtf8())) / L"Mr. Recko MR303";
+    }
+    std::error_code ec;
+    fs::create_directories(root / L"Projects", ec);
+    fs::create_directories(root / L"Samples", ec);
+    fs::create_directories(root / L"Exports", ec);
+    return wideToUtf8(root.wstring());
 }
 
 void loadRecentProjects(AppState& app) {
@@ -924,9 +945,13 @@ std::string openAudioFileDialog(HWND hwnd) {
     return {};
 }
 
-std::string saveWavFileDialog(HWND hwnd, const std::wstring& defaultName, const wchar_t* title = L"Export RECKO — Mr. Recko MR303 WAV") {
+std::string saveWavFileDialog(HWND hwnd,
+                              const std::wstring& defaultName,
+                              const wchar_t* title = L"Export RECKO — Mr. Recko MR303 WAV",
+                              const std::string& initialDirUtf8 = {}) {
     wchar_t fileBuf[MAX_PATH * 2]{};
     wcsncpy(fileBuf, defaultName.c_str(), MAX_PATH * 2 - 1);
+    std::wstring initDirW = utf8ToWide(initialDirUtf8);
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
@@ -934,29 +959,36 @@ std::string saveWavFileDialog(HWND hwnd, const std::wstring& defaultName, const 
     ofn.lpstrDefExt = L"wav";
     ofn.lpstrFile = fileBuf;
     ofn.nMaxFile = MAX_PATH * 2;
+    if (!initDirW.empty()) ofn.lpstrInitialDir = initDirW.c_str();
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER;
     ofn.lpstrTitle = title;
     if (GetSaveFileNameW(&ofn)) return wideToUtf8(fileBuf);
     return {};
 }
 
-std::string openProjectFileDialog(HWND hwnd) {
+std::string openProjectFileDialog(HWND hwnd, const std::string& initialDirUtf8 = {}) {
     wchar_t fileBuf[MAX_PATH * 2]{};
+    std::wstring initDirW = utf8ToWide(initialDirUtf8);
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
     ofn.lpstrFilter = L"Mr. Recko MR303 Project (*.mr303)\0*.mr303\0All Files (*.*)\0*.*\0";
     ofn.lpstrFile = fileBuf;
     ofn.nMaxFile = MAX_PATH * 2;
+    if (!initDirW.empty()) ofn.lpstrInitialDir = initDirW.c_str();
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
     ofn.lpstrTitle = L"Open Mr. Recko MR303 Project";
     if (GetOpenFileNameW(&ofn)) return wideToUtf8(fileBuf);
     return {};
 }
 
-std::string saveProjectFileDialog(HWND hwnd, const std::wstring& defaultName, const wchar_t* title) {
+std::string saveProjectFileDialog(HWND hwnd,
+                                  const std::wstring& defaultName,
+                                  const wchar_t* title,
+                                  const std::string& initialDirUtf8 = {}) {
     wchar_t fileBuf[MAX_PATH * 2]{};
     wcsncpy(fileBuf, defaultName.c_str(), MAX_PATH * 2 - 1);
+    std::wstring initDirW = utf8ToWide(initialDirUtf8);
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
@@ -964,6 +996,7 @@ std::string saveProjectFileDialog(HWND hwnd, const std::wstring& defaultName, co
     ofn.lpstrDefExt = L"mr303";
     ofn.lpstrFile = fileBuf;
     ofn.nMaxFile = MAX_PATH * 2;
+    if (!initDirW.empty()) ofn.lpstrInitialDir = initDirW.c_str();
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER;
     ofn.lpstrTitle = title;
     if (GetSaveFileNameW(&ofn)) return wideToUtf8(fileBuf);
@@ -1057,6 +1090,7 @@ void showTopPopupMenu(AppState& app, int menuIdx, POINT screenPt) {
         AppendMenuW(hPop, MF_STRING, IDM_FILE_SAVE_PROJECT,    L"&Save Project\tCtrl+S");
         AppendMenuW(hPop, MF_STRING, IDM_FILE_SAVE_PROJECT_AS, L"Save &Project As...\tCtrl+Shift+S");
         AppendMenuW(hPop, MF_STRING, IDM_FILE_SAVE_AS,         L"Save &As...");
+        AppendMenuW(hPop, MF_STRING, IDM_FILE_OPEN_DOCS_DIR,   L"Open Mr. Recko MR303 &Folder (Documents)...");
         AppendMenuW(hPop, MF_SEPARATOR, 0, nullptr);
 
         AppendMenuW(hPop, MF_STRING, IDM_FILE_SETTINGS,        L"&Audio / MIDI Settings...\tCtrl+,");
@@ -1194,6 +1228,28 @@ void showShortcutsDialog(HWND hwnd) {
         L"• Desni klik na MFX/REMAIN/CANCEL/DEL/MARK/TAP/HOLD: zaključava držanje (latch)\n"
         L"• Tipkovnica: 1–8 (Padovi), Space (HOLD), E (EXT SOURCE), F1–F4 (Banke A–D), P (PATTERN)";
     MessageBoxW(hwnd, msg, L"Mr.Recko MR-303 — Controls, Audio/ASIO & MIDI Guide", MB_OK | MB_ICONINFORMATION);
+}
+
+bool saveProjectAsInteractive(AppState& app, HWND hwnd, const wchar_t* dlgTitle) {
+    std::wstring defName = L"MR303_Project.mr303";
+    std::string initDir = app.userProjectsDir;
+    if (!app.currentProjectPath.empty()) {
+        fs::path curP(utf8ToWide(app.currentProjectPath));
+        if (curP.has_filename()) defName = curP.filename().wstring();
+        if (curP.has_parent_path()) initDir = wideToUtf8(curP.parent_path().wstring());
+    }
+    std::string p = saveProjectFileDialog(hwnd, defName, dlgTitle, initDir);
+    if (p.empty()) return false;
+    if (app.machine.saveProjectToFile(p)) {
+        app.currentProjectPath = p;
+        pushRecentProject(app, p);
+        app.midiMapper.saveToFile(app.midiMapPath);
+        updateWindowTitle(app);
+        return true;
+    }
+    MessageBoxW(hwnd, L"Spremanje projekta nije uspjelo. Provjerite ovlasti mape.",
+                L"RECKO — Mr. Recko MR303", MB_OK | MB_ICONERROR);
+    return false;
 }
 
 LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1575,26 +1631,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             UINT cmd = LOWORD(wParam);
             auto snap = app->machine.getUiSnapshot();
 
-            auto doSaveProjectAs = [&](const wchar_t* dlgTitle) {
-                std::wstring defName = L"MR303_Project.mr303";
-                if (!app->currentProjectPath.empty()) {
-                    fs::path curP(utf8ToWide(app->currentProjectPath));
-                    if (curP.has_filename()) defName = curP.filename().wstring();
-                }
-                std::string p = saveProjectFileDialog(hwnd, defName, dlgTitle);
-                if (!p.empty()) {
-                    if (app->machine.saveProjectToFile(p)) {
-                        app->currentProjectPath = p;
-                        pushRecentProject(*app, p);
-                        app->midiMapper.saveToFile(app->midiMapPath);
-                        updateWindowTitle(*app);
-                    } else {
-                        MessageBoxW(hwnd, L"Failed to save the project file. Please check folder permissions.",
-                                    L"RECKO — Mr. Recko MR303", MB_OK | MB_ICONERROR);
-                    }
-                }
-            };
-
             if (cmd == IDM_FILE_SETTINGS) {
                 openAudioMidiSettings(*app);
             } else if (cmd == IDM_FILE_SONG_ARRANGER) {
@@ -1615,13 +1651,13 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             } else if (cmd == IDM_FILE_EXPORT_WAV || cmd == IDM_FILE_EXPORT_TRIM) {
                 int cp = (snap.currentPad >= 0 && snap.currentPad < 32) ? snap.currentPad : 0;
                 wchar_t def[64]; swprintf(def, 64, L"MR303_%c%d.wav", L"ABCD"[cp / 8], (cp % 8) + 1);
-                std::string p = saveWavFileDialog(hwnd, def, L"Export RECKO — Mr. Recko MR303 WAV");
+                std::string p = saveWavFileDialog(hwnd, def, L"Export RECKO — Mr. Recko MR303 WAV", app->userExportsDir);
                 if (!p.empty()) app->machine.exportPadToWav(cp / 8, cp % 8, p, cmd == IDM_FILE_EXPORT_TRIM);
             } else if (cmd == IDM_FILE_RECORD_MASTER) {
                 if (app->masterRecorder.isRecording()) {
                     app->masterRecorder.stop();
                 } else {
-                    std::string p = saveWavFileDialog(hwnd, L"MR303_Session.wav", L"Record RECKO — Mr. Recko MR303 Master Output to WAV");
+                    std::string p = saveWavFileDialog(hwnd, L"MR303_Session.wav", L"Record RECKO — Mr. Recko MR303 Master Output to WAV", app->userExportsDir);
                     int recSr = static_cast<int>(std::round(app->machine.hostSampleRate()));
                     if (!p.empty()) app->masterRecorder.start(p, recSr > 0 ? recSr : mr303::kSampleRate);
                 }
@@ -1631,7 +1667,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 app->currentProjectPath.clear();
                 updateWindowTitle(*app);
             } else if (cmd == IDM_FILE_OPEN_PROJECT) {
-                std::string p = openProjectFileDialog(hwnd);
+                std::string p = openProjectFileDialog(hwnd, app->userProjectsDir);
                 if (!p.empty()) {
                     if (app->machine.loadProjectFromFile(p)) {
                         app->currentProjectPath = p;
@@ -1653,12 +1689,15 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                     L"RECKO — Mr. Recko MR303", MB_OK | MB_ICONERROR);
                     }
                 } else {
-                    doSaveProjectAs(L"Save Project As — RECKO Mr. Recko MR303");
+                    saveProjectAsInteractive(*app, hwnd, L"Save Project As — RECKO Mr. Recko MR303");
                 }
             } else if (cmd == IDM_FILE_SAVE_PROJECT_AS) {
-                doSaveProjectAs(L"Save Project As — RECKO Mr. Recko MR303");
+                saveProjectAsInteractive(*app, hwnd, L"Save Project As — RECKO Mr. Recko MR303");
             } else if (cmd == IDM_FILE_SAVE_AS) {
-                doSaveProjectAs(L"Save As — RECKO Mr. Recko MR303");
+                saveProjectAsInteractive(*app, hwnd, L"Save As — RECKO Mr. Recko MR303");
+            } else if (cmd == IDM_FILE_OPEN_DOCS_DIR) {
+                std::wstring wdir = utf8ToWide(app->userDocsDir);
+                ShellExecuteW(hwnd, L"open", wdir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             } else if (cmd >= IDM_FILE_RECENT_BASE && cmd < IDM_FILE_RECENT_BASE + static_cast<UINT>(kMaxRecentProjects)) {
                 size_t idx = static_cast<size_t>(cmd - IDM_FILE_RECENT_BASE);
                 if (idx < app->recentProjects.size()) {
@@ -1691,7 +1730,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     updateWindowTitle(*app);
                 }
             } else if (cmd == IDM_FILE_EXIT) {
-                DestroyWindow(hwnd);
+                SendMessageW(hwnd, WM_CLOSE, 0, 0);
             } else if (cmd == IDM_VIEW_FULLSCREEN) {
                 toggleFullscreen(*app);
             } else if (cmd == IDM_VIEW_SIZE_COMPACT) {
@@ -1727,7 +1766,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 mr303::platform::openPadMarkWaveformDialog(hwnd, app->machine, snap.activeBank, app->contextPadLocal);
             } else if (cmd == IDM_CTX_EXPORT_FULL || cmd == IDM_CTX_EXPORT_TRIM) {
                 wchar_t def[64]; swprintf(def, 64, L"MR303_%c%d.wav", L"ABCD"[snap.activeBank], app->contextPadLocal + 1);
-                std::string p = saveWavFileDialog(hwnd, def, L"Export RECKO — Mr. Recko MR303 WAV");
+                std::string p = saveWavFileDialog(hwnd, def, L"Export RECKO — Mr. Recko MR303 WAV", app->userExportsDir);
                 if (!p.empty()) app->machine.exportPadToWav(snap.activeBank, app->contextPadLocal, p, cmd == IDM_CTX_EXPORT_TRIM);
             } else if (cmd == IDM_CTX_LEARN_PAD) {
                 int pid = (app->contextPadLocal < 4) ? (mr303::ui::PAD_1 + app->contextPadLocal)
@@ -1749,17 +1788,44 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 showShortcutsDialog(hwnd);
             } else if (cmd == IDM_HELP_ABOUT) {
                 MessageBoxW(hwnd,
-                    L"RECKO — Mr. Recko MR303 (v1.6)\n"
+                    L"RECKO — Mr. Recko MR303 (v1.7)\n"
                     L"Hardware-Accurate Standalone Phrase Sampler for Windows 11\n\n"
                     L"• 1:1 3D Blender Cycles Photorealistic UI (RECKO / Mr. Recko MR303)\n"
+                    L"• My Documents Workspace: Documents\\Mr. Recko MR303\\ (Projects, auto-copied Samples, Exports)\n"
                     L"• Portable .mr303 Projects (Open, Open Recent, Save, Save Project As, Save As)\n"
                     L"• Sample Browser with Live Auto-Preview, Waveform & Favorite Folders (Right-Click + Favorites Bar)\n"
                     L"• Precision MARK & Start/End Editor (Zero-Crossing Snap + Sub-Block Accuracy + Waveform)\n"
                     L"• 256-Step Song Arranger (P1–P32 Pattern Chaining, Live Play/Stop, WAV & 320 kbps MP3 Export)\n"
-                    L"• Sample-Accurate 96 PPQN Sequencer, Dynamic 44.1–96 kHz ASIO/WASAPI & Microsecond MIDI Sync\n"
-                    L"• PC System Audio Loopback Capture + Master WAV Recorder + All 26 Hardware DSP Effects",
+                    L"• Sample-Accurate 96 PPQN Sequencer, Dynamic 44.1–96 kHz ASIO/WASAPI & Microsecond MIDI Sync",
                     L"About RECKO — Mr. Recko MR303", MB_OK | MB_ICONINFORMATION);
             }
+            return 0;
+        }
+
+        case WM_CLOSE: {
+            if (app->machine.hasUnsavedProjectChanges()) {
+                int res = MessageBoxW(hwnd,
+                                      L"Želite li spremiti projekt prije izlaska?",
+                                      L"RECKO — Mr. Recko MR303",
+                                      MB_YESNOCANCEL | MB_ICONQUESTION);
+                if (res == IDCANCEL) return 0;
+                if (res == IDYES) {
+                    if (!app->currentProjectPath.empty()) {
+                        if (!app->machine.saveProjectToFile(app->currentProjectPath)) {
+                            MessageBoxW(hwnd, L"Spremanje projekta nije uspjelo. Pokušajte Save Project As...",
+                                        L"RECKO — Mr. Recko MR303", MB_OK | MB_ICONERROR);
+                            return 0;
+                        }
+                        pushRecentProject(*app, app->currentProjectPath);
+                        app->midiMapper.saveToFile(app->midiMapPath);
+                    } else {
+                        if (!saveProjectAsInteractive(*app, hwnd, L"Save Project As — RECKO Mr. Recko MR303")) {
+                            return 0; // User cancelled Save Project As -> stay in app safely
+                        }
+                    }
+                }
+            }
+            DestroyWindow(hwnd);
             return 0;
         }
 
@@ -1794,7 +1860,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
         app.smartMediaDir = userBaseDir + "\\smartmedia";
         app.midiMapPath = app.dataDir + "\\mr303_midi_map.ini";
         app.recentProjectsPath = app.dataDir + "\\recent_projects.txt";
+
+        // Dedicated My Documents workspace: Documents\Mr. Recko MR303\{Projects, Samples, Exports}
+        app.userDocsDir = getUserDocumentsWorkspaceDirUtf8();
+        app.userProjectsDir = app.userDocsDir + "\\Projects";
+        app.userSamplesDir  = app.userDocsDir + "\\Samples";
+        app.userExportsDir  = app.userDocsDir + "\\Exports";
+
         app.machine.setSmartMediaDir(app.smartMediaDir);
+        app.machine.setUserSamplesDir(app.userSamplesDir);
         // Always launch completely empty (zero preloaded samples); user can open projects via File -> Open / Open Recent Project!
         app.midiMapper.loadFromFile(app.midiMapPath);
         loadRecentProjects(app);

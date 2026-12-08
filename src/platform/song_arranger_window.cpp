@@ -10,12 +10,14 @@
 #include <windows.h>
 #include <commdlg.h>
 #include <dwmapi.h>
+#include <shlobj.h>
 
 #include "platform/song_arranger_window.h"
 #include "platform/resource.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <string>
 
 namespace mr303::platform {
@@ -202,6 +204,14 @@ void drawSp303Button(HDC hdc, HFONT font, const RECT& r, const wchar_t* text,
 std::string saveSongDialog(HWND hwnd, bool isMp3) {
     wchar_t fileBuf[MAX_PATH * 2]{};
     wcsncpy(fileBuf, isMp3 ? L"MR303_Song.mp3" : L"MR303_Song.wav", MAX_PATH * 2 - 1);
+    std::wstring initDirW;
+    wchar_t docsBuf[MAX_PATH]{};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, SHGFP_TYPE_CURRENT, docsBuf)) && docsBuf[0]) {
+        std::filesystem::path expDir = std::filesystem::path(docsBuf) / L"Mr. Recko MR303" / L"Exports";
+        std::error_code ec;
+        std::filesystem::create_directories(expDir, ec);
+        initDirW = expDir.wstring();
+    }
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
@@ -216,6 +226,7 @@ std::string saveSongDialog(HWND hwnd, bool isMp3) {
     }
     ofn.lpstrFile = fileBuf;
     ofn.nMaxFile = MAX_PATH * 2;
+    if (!initDirW.empty()) ofn.lpstrInitialDir = initDirW.c_str();
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER;
     if (GetSaveFileNameW(&ofn)) return w2u(fileBuf);
     return {};
