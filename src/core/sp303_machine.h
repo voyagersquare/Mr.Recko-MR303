@@ -197,6 +197,10 @@ private:
     int markTempStartFrame_ = 0;
     int editOrigStartFrame_ = 0;
     int editOrigEndFrame_ = 0;
+    bool editOrigMarkActive_ = false;
+    bool editWasMarked_ = false;
+    bool editTouchedStart_ = false;
+    bool editTouchedEnd_ = false;
     int editFineOffsetStart_ = 0;
     int editFineOffsetEnd_ = 0;
 

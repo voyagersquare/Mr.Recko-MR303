@@ -617,6 +617,14 @@ void SP303Machine::onButtonDown(int controlId) {
             return;
         }
         // Cancel any active workflow cleanly
+        if (mode_ == MachineMode::EditStartEndLevel &&
+            currentPad_ >= 0 && currentPad_ < kTotalPads && samples_[currentPad_].hasData) {
+            SampleSlot& s = samples_[currentPad_];
+            s.startFrame = editOrigStartFrame_;
+            s.endFrame = editOrigEndFrame_;
+            s.markActive = editOrigMarkActive_;
+            s.originalBpm = estimateBpmFromDuration(static_cast<double>(s.playEnd() - s.playStart()) / s.sampleRate);
+        }
         if (mode_ == MachineMode::SamplingActive || mode_ == MachineMode::ResamplingActive) {
             recBufL_.clear(); recBufR_.clear();
         }
@@ -1005,21 +1013,59 @@ void SP303Machine::onButtonDown(int controlId) {
         // ---- Edit Start/End/Level & Edit Time/BPM ----
         case MachineMode::EditStartEndLevel:
             if (controlId == ui::BTN_START_END) {
-                // Commit fine offsets
+                // Live Start/End edits are already applied; finalize BPM & return to Normal
                 if (currentPad_ >= 0 && currentPad_ < kTotalPads && samples_[currentPad_].hasData) {
                     SampleSlot& s = samples_[currentPad_];
-                    int minGap = std::max(1, s.sampleRate / 10); // 100ms minimum (manual p. 40)
-                    int newStart = std::clamp(editOrigStartFrame_ + editFineOffsetStart_, 0, std::max(0, s.totalFrames() - minGap));
-                    int newEnd   = std::clamp(editOrigEndFrame_ + editFineOffsetEnd_, std::min(s.totalFrames(), newStart + minGap), s.totalFrames());
-                    s.startFrame = newStart;
-                    s.endFrame = newEnd;
                     s.markActive = (s.startFrame > 0 || s.endFrame < s.totalFrames());
-                    s.originalBpm = estimateBpmFromDuration(static_cast<double>(s.endFrame - s.startFrame) / s.sampleRate);
+                    s.originalBpm = estimateBpmFromDuration(static_cast<double>(s.playEnd() - s.playStart()) / s.sampleRate);
+                    char buf[8]; std::snprintf(buf, sizeof(buf), "%3d", static_cast<int>(std::round(s.originalBpm)));
+                    showTempDisplay(buf, 1.2);
                 }
                 mode_ = MachineMode::Normal;
                 return;
             }
-            if (localPad >= 0) handlePadPressNormal(localPad);
+            if (bankIdx >= 0) {
+                if (bankIdx >= 2 && (!cardInserted_ || !cardFormatted_)) return;
+                activeSampleBank_ = bankIdx;
+                return;
+            }
+            if (controlId == ui::BTN_LOOP && currentPad_ >= 0 && currentPad_ < kTotalPads && samples_[currentPad_].hasData) {
+                samples_[currentPad_].loopMode = !samples_[currentPad_].loopMode;
+                return;
+            }
+            if (controlId == ui::BTN_GATE && currentPad_ >= 0 && currentPad_ < kTotalPads && samples_[currentPad_].hasData) {
+                samples_[currentPad_].gateMode = !samples_[currentPad_].gateMode;
+                return;
+            }
+            if (controlId == ui::BTN_REVERSE && currentPad_ >= 0 && currentPad_ < kTotalPads && samples_[currentPad_].hasData) {
+                samples_[currentPad_].reverseMode = !samples_[currentPad_].reverseMode;
+                return;
+            }
+            if (controlId == ui::BTN_MARK && currentPad_ >= 0 && currentPad_ < kTotalPads && samples_[currentPad_].hasData) {
+                SampleSlot& s = samples_[currentPad_];
+                s.markActive = false;
+                s.startFrame = 0;
+                s.endFrame = s.totalFrames();
+                editOrigStartFrame_ = 0;
+                editOrigEndFrame_ = s.totalFrames();
+                editOrigMarkActive_ = false;
+                editWasMarked_ = false;
+                editTouchedStart_ = editTouchedEnd_ = false;
+                return;
+            }
+            if (localPad >= 0) {
+                int prevPad = currentPad_;
+                handlePadPressNormal(localPad);
+                if (currentPad_ != prevPad && currentPad_ >= 0 && currentPad_ < kTotalPads && samples_[currentPad_].hasData) {
+                    SampleSlot& ns = samples_[currentPad_];
+                    editOrigStartFrame_ = ns.playStart();
+                    editOrigEndFrame_   = ns.playEnd();
+                    editOrigMarkActive_ = ns.markActive;
+                    editWasMarked_      = ns.markActive;
+                    editTouchedStart_ = editTouchedEnd_ = false;
+                    editFineOffsetStart_ = editFineOffsetEnd_ = 0;
+                }
+            }
             return;
 
         case MachineMode::EditTimeBpm:
@@ -1263,14 +1309,7 @@ void SP303Machine::onButtonDown(int controlId) {
         if (currentPad_ >= 0 && currentPad_ < kTotalPads && samples_[currentPad_].hasData) {
             SampleSlot& s = samples_[currentPad_];
             if (!markWaitingEnd_) {
-                if (s.markActive && !voices_.isPadPlaying(currentPad_)) {
-                    // Toggle markers off when pressed while stopped
-                    s.markActive = false;
-                    s.startFrame = 0;
-                    s.endFrame = s.totalFrames();
-                    return;
-                }
-                if (s.markActive && voices_.isPadPlaying(currentPad_)) {
+                if (s.markActive) {
                     // Clear existing mark to re-do (manual p. 39)
                     s.markActive = false;
                     s.startFrame = 0;
@@ -1279,19 +1318,28 @@ void SP303Machine::onButtonDown(int controlId) {
                 }
                 if (voices_.isPadPlaying(currentPad_)) {
                     double curSec = voices_.currentPadPlayheadSec(currentPad_, s);
-                    markTempStartFrame_ = std::clamp(static_cast<int>(curSec * s.sampleRate), 0, std::max(0, s.totalFrames() - 1));
+                    int minGap = std::max(1, s.sampleRate / 10);
+                    markTempStartFrame_ = std::clamp(static_cast<int>(curSec * s.sampleRate),
+                                                     0, std::max(0, s.totalFrames() - minGap));
                     markWaitingEnd_ = true;
                     showTempDisplay("---", 1.5);
+                } else {
+                    // Pad is stopped and unmarked: start playing from 0 so user can click MARK for Start & End!
+                    voices_.triggerPad(currentPad_, s, 1.0f, false, true);
                 }
             } else {
-                double curSec = voices_.currentPadPlayheadSec(currentPad_, s);
                 int minGap = std::max(1, s.sampleRate / 10);
-                int endF = std::clamp(static_cast<int>(curSec * s.sampleRate),
-                                      std::min(s.totalFrames(), markTempStartFrame_ + minGap), s.totalFrames());
+                int endF = s.totalFrames();
+                if (voices_.isPadPlaying(currentPad_)) {
+                    double curSec = voices_.currentPadPlayheadSec(currentPad_, s);
+                    endF = std::clamp(static_cast<int>(curSec * s.sampleRate),
+                                      std::min(s.totalFrames(), markTempStartFrame_ + minGap),
+                                      s.totalFrames());
+                }
                 s.startFrame = markTempStartFrame_;
                 s.endFrame = endF;
-                s.markActive = true;
-                s.originalBpm = estimateBpmFromDuration(static_cast<double>(s.endFrame - s.startFrame) / s.sampleRate);
+                s.markActive = (s.startFrame > 0 || s.endFrame < s.totalFrames());
+                s.originalBpm = estimateBpmFromDuration(static_cast<double>(s.playEnd() - s.playStart()) / s.sampleRate);
                 markWaitingEnd_ = false;
                 char buf[8]; std::snprintf(buf, sizeof(buf), "%3d", static_cast<int>(std::round(s.originalBpm)));
                 showTempDisplay(buf, 1.4);
@@ -1300,12 +1348,17 @@ void SP303Machine::onButtonDown(int controlId) {
         return;
     }
 
-    // START/END/LEVEL button
+    // START/END/LEVEL button (manual p. 38 & 40: live Start Point, End Point & Level editing)
     if (controlId == ui::BTN_START_END) {
         if (currentPad_ == kExtSourcePad || (currentPad_ >= 0 && currentPad_ < kTotalPads && samples_[currentPad_].hasData)) {
             if (currentPad_ >= 0 && currentPad_ < kTotalPads) {
-                editOrigStartFrame_ = samples_[currentPad_].playStart();
-                editOrigEndFrame_   = samples_[currentPad_].playEnd();
+                SampleSlot& s = samples_[currentPad_];
+                editOrigStartFrame_ = s.playStart();
+                editOrigEndFrame_   = s.playEnd();
+                editOrigMarkActive_ = s.markActive;
+                editWasMarked_      = s.markActive;
+                editTouchedStart_   = false;
+                editTouchedEnd_     = false;
                 editFineOffsetStart_ = 0;
                 editFineOffsetEnd_   = 0;
             }
@@ -1502,7 +1555,7 @@ void SP303Machine::onKnobChanged(int knobId, float norm01) {
         }
     }
 
-    // Edit START / END / LEVEL (manual p. 38 & 40)
+    // Edit START / END / LEVEL (manual p. 38 & 40 — LIVE real-time Start & End Point updates!)
     if (mode_ == MachineMode::EditStartEndLevel) {
         if (ctrlIdx == 2) {
             if (currentPad_ == kExtSourcePad) {
@@ -1516,14 +1569,55 @@ void SP303Machine::onKnobChanged(int knobId, float norm01) {
         }
         if (currentPad_ >= 0 && currentPad_ < kTotalPads && samples_[currentPad_].hasData) {
             SampleSlot& s = samples_[currentPad_];
-            // Center = 0, ±130 ms fine range (manual p. 40!)
-            float centered = (norm01 - 0.5f) * 2.0f; // [-1..1]
-            int offsetMs = static_cast<int>(std::round(centered * 130.0f));
-            int offsetFrames = static_cast<int>(std::round((centered * 0.130) * s.sampleRate));
-            if (ctrlIdx == 0) editFineOffsetStart_ = offsetFrames;
-            else if (ctrlIdx == 1) editFineOffsetEnd_ = offsetFrames;
-            char buf[8]; std::snprintf(buf, sizeof(buf), "%3d", std::clamp(offsetMs / 2, -64, 64));
-            showTempDisplay(buf, 1.0);
+            const int total = s.totalFrames();
+            const int minGap = std::min(total, std::max(1, s.sampleRate / 10)); // 100 ms min gap (manual p. 40)
+
+            if (!editWasMarked_) {
+                // Full-sample interactive Start/End trimming when no MARK was set beforehand!
+                int curStart = editTouchedStart_ ? s.startFrame : editOrigStartFrame_;
+                int curEnd   = editTouchedEnd_   ? s.endFrame   : editOrigEndFrame_;
+                if (ctrlIdx == 0) {
+                    editTouchedStart_ = true;
+                    int maxStart = std::max(0, curEnd - minGap);
+                    curStart = std::clamp(static_cast<int>(std::round(norm01 * static_cast<double>(maxStart))), 0, maxStart);
+                    char buf[8]; std::snprintf(buf, sizeof(buf), "%3d", static_cast<int>(std::round(norm01 * 99.f)));
+                    showTempDisplay(buf, 1.0);
+                } else if (ctrlIdx == 1) {
+                    editTouchedEnd_ = true;
+                    int minEnd = std::min(total, curStart + minGap);
+                    curEnd = std::clamp(minEnd + static_cast<int>(std::round(norm01 * static_cast<double>(total - minEnd))), minEnd, total);
+                    char buf[8]; std::snprintf(buf, sizeof(buf), "%3d", std::clamp(static_cast<int>(std::round(norm01 * 100.f)), 1, 100));
+                    showTempDisplay(buf, 1.0);
+                }
+                s.startFrame = curStart;
+                s.endFrame   = curEnd;
+                s.markActive = (s.startFrame > 0 || s.endFrame < total);
+                s.originalBpm = estimateBpmFromDuration(static_cast<double>(std::max(1, s.playEnd() - s.playStart())) / s.sampleRate);
+            } else {
+                // Fine-tuning around marked Start / End Points (center = 0 restores original point, ±130ms..±750ms)
+                const double rangeSec = std::clamp(s.durationSeconds() * 0.12, 0.130, 0.750);
+                const float centered = (norm01 - 0.5f) * 2.0f; // [-1..1]
+                const int offsetFrames = static_cast<int>(std::round((centered * rangeSec) * s.sampleRate));
+                if (ctrlIdx == 0) {
+                    editTouchedStart_ = true;
+                    editFineOffsetStart_ = offsetFrames;
+                } else if (ctrlIdx == 1) {
+                    editTouchedEnd_ = true;
+                    editFineOffsetEnd_ = offsetFrames;
+                }
+                int newStart = editOrigStartFrame_ + (editTouchedStart_ ? editFineOffsetStart_ : 0);
+                int newEnd   = editOrigEndFrame_   + (editTouchedEnd_   ? editFineOffsetEnd_   : 0);
+                newStart = std::clamp(newStart, 0, std::max(0, total - minGap));
+                newEnd   = std::clamp(newEnd, std::min(total, newStart + minGap), total);
+                s.startFrame = newStart;
+                s.endFrame   = newEnd;
+                s.markActive = (s.startFrame > 0 || s.endFrame < total);
+                s.originalBpm = estimateBpmFromDuration(static_cast<double>(std::max(1, s.playEnd() - s.playStart())) / s.sampleRate);
+
+                int dispVal = static_cast<int>(std::round(centered * 64.0f));
+                char buf[8]; std::snprintf(buf, sizeof(buf), "%3d", std::clamp(dispVal, -64, 64));
+                showTempDisplay(buf, 1.0);
+            }
             return;
         }
     }
@@ -1921,6 +2015,17 @@ void SP303Machine::processAudioBlock(const float* inInterleaved, float* outInter
 
         outInterleaved[i * 2]     = outL;
         outInterleaved[i * 2 + 1] = outR;
+    }
+
+    // If pad finished playing naturally while waiting for End Point in MARK mode, commit Start Point only!
+    if (markWaitingEnd_ && currentPad_ >= 0 && currentPad_ < kTotalPads &&
+        samples_[currentPad_].hasData && !voices_.isPadPlaying(currentPad_)) {
+        SampleSlot& s = samples_[currentPad_];
+        s.startFrame = markTempStartFrame_;
+        s.endFrame = s.totalFrames();
+        s.markActive = (s.startFrame > 0);
+        s.originalBpm = estimateBpmFromDuration(static_cast<double>(s.playEnd() - s.playStart()) / s.sampleRate);
+        markWaitingEnd_ = false;
     }
 
     // Update PEAK LED (lights above ~0.78 linear / -2.1 dBFS, smooth decay)

@@ -236,6 +236,81 @@ int main() {
         fs::remove(recPath);
     }
 
+    // 7. Verify Live START/END/LEVEL (CTRL 1 = Start Point, CTRL 2 = End Point) & MARK
+    {
+        auto rmsOf = [](const std::vector<float>& v) {
+            double s = 0.0;
+            for (float x : v) s += static_cast<double>(x) * static_cast<double>(x);
+            return std::sqrt(s / std::max<size_t>(1, v.size()));
+        };
+
+        SP303Machine se;
+        se.powerOn(true);
+        // Sample 1.0s audio onto Bank B Pad 3 (global idx 10): first 0.5s silence, last 0.5s loud 440 Hz tone
+        std::vector<float> testWav(44100 * 2, 0.0f);
+        for (int i = 22050; i < 44100; ++i) {
+            float v = 0.6f * std::sin(2.0f * 3.14159265f * 440.0f * i / 44100.0f);
+            testWav[i * 2] = v;
+            testWav[i * 2 + 1] = v;
+        }
+        std::string seWavPath = (tmpDir / "mr303_start_end_test.wav").string();
+        WavStreamRecorder wr;
+        wr.start(seWavPath, 44100);
+        wr.writeFrames(testWav.data(), 44100);
+        wr.stop();
+
+        check(se.loadAudioToPad(1, 2, seWavPath), "Loaded 1.0s test WAV onto Bank B Pad 3");
+        se.onButtonDown(ui::BTN_BANK_B); se.onButtonUp(ui::BTN_BANK_B);
+        se.onButtonDown(ui::PAD_3); se.onButtonUp(ui::PAD_3);
+
+        // Before trimming, first 1024 samples are silent!
+        std::vector<float> buf(1024 * 2, 0.f);
+        se.processAudioBlock(nullptr, buf.data(), 1024, 0);
+        check(rmsOf(buf) < 1e-4, "Untrimmed sample starts with silence");
+
+        // Press START/END/LEVEL and turn CTRL 1 (Start Point) to 0.65 (past the 0.5s silence) LIVE!
+        se.onButtonDown(ui::BTN_START_END); se.onButtonUp(ui::BTN_START_END);
+        se.onKnobChanged(ui::KNOB_CTRL1, 0.65f);
+        check(se.sampleSlot(10).markActive && se.sampleSlot(10).startFrame > 22050,
+              "START/END/LEVEL CTRL 1 updates startFrame & markActive immediately");
+        // Trigger pad WHILE still in START/END/LEVEL — MUST hear loud tone immediately!
+        se.onButtonDown(ui::PAD_3); se.onButtonUp(ui::PAD_3);
+        se.processAudioBlock(nullptr, buf.data(), 1024, 0);
+        check(rmsOf(buf) > 0.1, "START/END/LEVEL CTRL 1 moves Start Point LIVE during audition");
+
+        // Turn CTRL 2 (End Point) to 0.5 -> shortens endFrame LIVE!
+        se.onKnobChanged(ui::KNOB_CTRL2, 0.50f);
+        check(se.sampleSlot(10).endFrame < 40000 && se.sampleSlot(10).endFrame > se.sampleSlot(10).startFrame,
+              "START/END/LEVEL CTRL 2 moves End Point LIVE");
+        se.onButtonDown(ui::BTN_START_END); se.onButtonUp(ui::BTN_START_END); // Commit
+
+        // Verify trimmed WAV export reflects shortened Start..End duration
+        std::string trimOut = (tmpDir / "mr303_start_end_trim.wav").string();
+        check(se.exportPadToWav(1, 2, trimOut, true), "Exported trimmed Start/End WAV");
+        auto origSz = fs::file_size(seWavPath);
+        auto trimSz = fs::file_size(trimOut);
+        check(trimSz > 44 && trimSz < origSz / 2, "Trimmed Start/End WAV is significantly shorter than original");
+
+        // Verify live MARK: clear old mark, play pad, mark Start at ~0.55s, mark End at ~0.75s
+        se.onButtonDown(ui::BTN_MARK); se.onButtonUp(ui::BTN_MARK); // clears old mark
+        check(!se.sampleSlot(10).markActive, "MARK clears previous mark cleanly");
+        se.onButtonDown(ui::PAD_3); se.onButtonUp(ui::PAD_3);
+        for (int b = 0; b < 48; ++b) se.processAudioBlock(nullptr, out.data(), 512, 0); // ~0.55s
+        se.onButtonDown(ui::BTN_MARK); se.onButtonUp(ui::BTN_MARK); // Start Point
+        for (int b = 0; b < 18; ++b) se.processAudioBlock(nullptr, out.data(), 512, 0); // ~0.21s later
+        se.onButtonDown(ui::BTN_MARK); se.onButtonUp(ui::BTN_MARK); // End Point
+        check(se.sampleSlot(10).markActive && se.sampleSlot(10).startFrame > 22050 && se.sampleSlot(10).endFrame < 40000,
+              "Live MARK captures both Start Point and End Point accurately");
+
+        // Verify retriggering after live MARK plays loud tone right away (from ~0.55s)
+        se.onButtonDown(ui::PAD_3); se.onButtonUp(ui::PAD_3);
+        se.processAudioBlock(nullptr, buf.data(), 1024, 0);
+        check(rmsOf(buf) > 0.1, "Live MARK playback starts directly from marked Start Point");
+
+        fs::remove(seWavPath);
+        fs::remove(trimOut);
+    }
+
     std::cout << "\nALL MR.RECKO MR-303 DSP, HARDWARE STATE, MIDI, RECORDING & UI TESTS PASSED!\n";
     return 0;
 }
