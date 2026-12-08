@@ -87,10 +87,10 @@ int bankControlToIdx(int ctrlId) {
 SP303Machine::SP303Machine() {
     songSteps_.fill(-1);
     initDefaultFxKnobs();
-    populateFactoryBankA(samples_, patterns_);
-    // Default current pad = A1, FX assigned to A1 for instant tactile fun
+    // Open completely empty — zero preloaded samples and zero preloaded patterns!
+    for (auto& s : samples_) s.clear();
+    for (auto& p : patterns_) p.clear();
     currentPad_ = 0;
-    samples_[0].fxAssign = true;
     powerOn(false);
 }
 
@@ -206,6 +206,26 @@ void SP303Machine::powerOff() {
     poweredOn_ = false;
     patternPlaying_ = false;
     mode_ = MachineMode::PowerOff;
+}
+
+void SP303Machine::clearAllData() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    voices_.stopAll();
+    fx_.reset();
+    for (auto& s : samples_) s.clear();
+    for (auto& p : patterns_) p.clear();
+    songSteps_.fill(-1);
+    songPlaying_ = false;
+    songCurrentStep_ = -1;
+    currentPad_ = 0;
+    activeSampleBank_ = 0;
+    activePatternBank_ = 0;
+    patternBpm_ = 92.0f;
+    patternPlaying_ = false;
+    playingPatternIdx_ = -1;
+    patternSelectMode_ = false;
+    mode_ = MachineMode::Normal;
+    showTempDisplay("CLr", 1.0);
 }
 
 void SP303Machine::resetFactoryData() {
@@ -1277,6 +1297,7 @@ void SP303Machine::onButtonDown(int controlId) {
     // PATTERN SELECT toggle
     if (controlId == ui::BTN_PATTERN_SEL) {
         patternSelectMode_ = !patternSelectMode_;
+        tempDisplayTimer_ = 0.0;
         return;
     }
 

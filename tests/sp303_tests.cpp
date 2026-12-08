@@ -79,9 +79,19 @@ int main() {
         check(noiseEnergy > 0.01, "Vinyl Sim generates analog vinyl surface noise & crackle");
     }
 
-    // 3. Full Hardware Machine State, Polyphony, Sampling, Resampling, Truncate, Sequencer, Card Backup & MIDI
+    // 3. Verify fresh launch opens 100% EMPTY (zero preloaded samples, zero preloaded patterns!)
     SP303Machine sp;
     sp.powerOn(true); // skip 1.15s boot wait for fast test
+    {
+        bool anySample = false, anyPattern = false;
+        for (int i = 0; i < kTotalPads; ++i) {
+            if (sp.sampleSlot(i).hasData) anySample = true;
+            if (sp.patternSlot(i).hasData) anyPattern = true;
+        }
+        check(!anySample && !anyPattern, "Program opens completely empty (0 samples, 0 patterns)");
+    }
+    // Load optional Demo Kit explicitly to exercise Bank A & Pattern A1 DSP/state tests
+    sp.resetFactoryData();
     std::vector<float> dummyIn(512 * 2, 0.f);
     std::vector<float> out(512 * 2, 0.f);
 
@@ -315,6 +325,7 @@ int main() {
     {
         SP303Machine songSp;
         songSp.powerOn(true);
+        songSp.resetFactoryData();
         // Place P1 (Factory Demo Pattern A1) on step 0, step 1, and step 2; then delete step 1
         songSp.setSongStep(0, 0);
         songSp.setSongStep(1, 0);
@@ -367,6 +378,7 @@ int main() {
     {
         SP303Machine sp48;
         sp48.powerOn(true);
+        sp48.resetFactoryData();
         sp48.setHostSampleRate(48000.0);
         check(std::fabs(sp48.hostSampleRate() - 48000.0) < 0.1, "SP303Machine accepts 48 kHz host sample rate");
 

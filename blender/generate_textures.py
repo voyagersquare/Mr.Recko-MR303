@@ -222,11 +222,11 @@ def generate_faceplate_textures():
     # RECKO logo (left)
     draw_recko_logo(d, px(0.112), py(0.052), py(0.025))
 
-    # Mr. MR303 (right)
-    f_mr = load_font(FONT_REG, py(0.0245))
-    f_model = load_font(FONT_BOLD, py(0.0255))
-    draw_centered_text(d, px(0.712), py(0.0665), "Mr.", f_mr, (30, 31, 34, 255), tracking=1.2)
-    draw_centered_text(d, px(0.816), py(0.0665), "MR303", f_model, (18, 19, 22, 255), tracking=1.0)
+    # Mr. Recko + MR303 (right)
+    f_mr = load_font(FONT_REG, py(0.0235))
+    f_model = load_font(FONT_BOLD, py(0.0245))
+    draw_centered_text(d, px(0.618), py(0.0665), "Mr. Recko", f_mr, (30, 31, 34, 255), tracking=1.0)
+    draw_centered_text(d, px(0.818), py(0.0665), "MR303", f_model, (18, 19, 22, 255), tracking=1.0)
 
     # 2. Upper Deep-Black Satin Polycarbonate Control Panel (x=0.112..0.878, y=0.087..0.433)
     px0, py0, px1, py1 = px(0.112), py(0.087), px(0.878), py(0.433)

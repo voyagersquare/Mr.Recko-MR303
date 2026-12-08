@@ -13,6 +13,7 @@
 #include <mmsystem.h>
 #include <ole2.h>
 #include <shellapi.h>
+#include <shlobj.h>
 
 #include "core/midi_mapper.h"
 #include "core/sp303_machine.h"
@@ -61,6 +62,7 @@ enum CmdId : UINT {
     IDM_FILE_EXPORT_WAV,
     IDM_FILE_EXPORT_TRIM,
     IDM_FILE_RECORD_MASTER,
+    IDM_FILE_NEW_EMPTY,
     IDM_FILE_SAVE_STATE,
     IDM_FILE_LOAD_STATE,
     IDM_FILE_RESET_FACTORY,
@@ -258,8 +260,21 @@ void getClientNormCoords(const AppState& app, HWND hwnd, int mx, int my, float& 
     ny = static_cast<float>(my - sr.top) / dh;
 }
 
+std::string getWritableAppBaseDirUtf8() {
+    // When installed into C:\Program Files\..., standard users cannot write next to the .exe.
+    // Use %LOCALAPPDATA%\Recko\MrRecko-MR303 cleanly!
+    wchar_t localApp[MAX_PATH]{};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, localApp)) && localApp[0]) {
+        fs::path p = fs::path(localApp) / L"Recko" / L"MrRecko-MR303";
+        std::error_code ec;
+        fs::create_directories(p, ec);
+        if (!ec) return wideToUtf8(p.wstring());
+    }
+    return getExeDirUtf8();
+}
+
 void updateWindowTitle(AppState& app) {
-    std::wstring title = L"Recko — Mr. MR303";
+    std::wstring title = L"RECKO — Mr. Recko MR303";
     if (app.backendMode == AudioBackendMode::Asio && app.asioHost.isRunning()) {
         title += L"  [ASIO: " + utf8ToWide(app.asioHost.activeDriverName()) + L"]";
     } else if (app.backendMode == AudioBackendMode::None) {
@@ -949,9 +964,10 @@ void showTopPopupMenu(AppState& app, int menuIdx, POINT screenPt) {
                     app.masterRecorder.isRecording() ? L"■ &Stop Recording Master Output WAV\tCtrl+R"
                                                      : L"● &Record Master Output to WAV...\tCtrl+R");
         AppendMenuW(hPop, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(hPop, MF_STRING, IDM_FILE_NEW_EMPTY,      L"&New Empty Project (Clear All Pads && Patterns)");
         AppendMenuW(hPop, MF_STRING, IDM_FILE_SAVE_STATE,     L"&Save MR303 State\tCtrl+S");
         AppendMenuW(hPop, MF_STRING, IDM_FILE_LOAD_STATE,     L"Re&load Saved State");
-        AppendMenuW(hPop, MF_STRING, IDM_FILE_RESET_FACTORY,  L"Reset Factory Bank A + Demo Pattern");
+        AppendMenuW(hPop, MF_STRING, IDM_FILE_RESET_FACTORY,  L"Load Factory Demo Kit (Bank A + Pattern A1)");
         AppendMenuW(hPop, MF_SEPARATOR, 0, nullptr);
 
         HMENU hCard = CreatePopupMenu();
@@ -1457,14 +1473,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     if (!p.empty()) app->masterRecorder.start(p, recSr > 0 ? recSr : mr303::kSampleRate);
                 }
                 updateWindowTitle(*app);
+            } else if (cmd == IDM_FILE_NEW_EMPTY) {
+                app->machine.clearAllData();
             } else if (cmd == IDM_FILE_SAVE_STATE) {
                 app->machine.saveStateToDir(app->dataDir);
                 app->midiMapper.saveToFile(app->midiMapPath);
             } else if (cmd == IDM_FILE_LOAD_STATE) {
                 app->machine.loadStateFromDir(app->dataDir);
             } else if (cmd == IDM_FILE_RESET_FACTORY) {
-                if (MessageBoxW(hwnd, L"Restore Factory Bank A (Pads 1-8) and Demo Pattern A1?",
-                                L"Recko — Mr. MR303", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                if (MessageBoxW(hwnd, L"Load Factory Demo Kit (Bank A Pads 1-8 and Demo Pattern A1)?",
+                                L"RECKO — Mr. Recko MR303", MB_YESNO | MB_ICONQUESTION) == IDYES) {
                     app->machine.resetFactoryData();
                 }
             } else if (cmd == IDM_FILE_EXIT) {
@@ -1504,7 +1522,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 mr303::platform::openPadMarkWaveformDialog(hwnd, app->machine, snap.activeBank, app->contextPadLocal);
             } else if (cmd == IDM_CTX_EXPORT_FULL || cmd == IDM_CTX_EXPORT_TRIM) {
                 wchar_t def[64]; swprintf(def, 64, L"MR303_%c%d.wav", L"ABCD"[snap.activeBank], app->contextPadLocal + 1);
-                std::string p = saveWavFileDialog(hwnd, def, L"Export Recko Mr. MR303 WAV");
+                std::string p = saveWavFileDialog(hwnd, def, L"Export RECKO — Mr. Recko MR303 WAV");
                 if (!p.empty()) app->machine.exportPadToWav(snap.activeBank, app->contextPadLocal, p, cmd == IDM_CTX_EXPORT_TRIM);
             } else if (cmd == IDM_CTX_LEARN_PAD) {
                 int pid = (app->contextPadLocal < 4) ? (mr303::ui::PAD_1 + app->contextPadLocal)
@@ -1526,15 +1544,15 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 showShortcutsDialog(hwnd);
             } else if (cmd == IDM_HELP_ABOUT) {
                 MessageBoxW(hwnd,
-                    L"Recko — Mr. MR303 (v1.5)\n"
+                    L"RECKO — Mr. Recko MR303 (v1.5)\n"
                     L"Hardware-Accurate Standalone Phrase Sampler for Windows 11\n\n"
-                    L"• 1:1 3D Blender Cycles Photorealistic UI (RECKO Mr. MR303)\n"
+                    L"• 1:1 3D Blender Cycles Photorealistic UI (RECKO / Mr. Recko MR303)\n"
                     L"• Sample Browser with Live Auto-Preview, Play/Stop, Loop & Interactive Waveform\n"
                     L"• Precision MARK & Start/End Editor (Zero-Crossing Snap + Sub-Block Accuracy + Waveform)\n"
                     L"• 256-Step Song Arranger (P1–P32 Pattern Chaining, Live Play/Stop, WAV & 320 kbps MP3 Export)\n"
                     L"• Sample-Accurate 96 PPQN Sequencer, Dynamic 44.1–96 kHz ASIO/WASAPI & Microsecond MIDI Sync\n"
                     L"• PC System Audio Loopback Capture + Master WAV Recorder + All 26 Hardware DSP Effects",
-                    L"About Recko — Mr. MR303", MB_OK | MB_ICONINFORMATION);
+                    L"About RECKO — Mr. Recko MR303", MB_OK | MB_ICONINFORMATION);
             }
             return 0;
         }
@@ -1542,7 +1560,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_DESTROY:
             mr303::platform::closeSongArrangerWindow();
             app->masterRecorder.stop();
-            app->machine.saveStateToDir(app->dataDir);
             app->midiMapper.saveToFile(app->midiMapPath);
             PostQuitMessage(0);
             return 0;
@@ -1566,16 +1583,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
         app.menuFont = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
 
-        std::string exeDir = getExeDirUtf8();
-        app.dataDir = exeDir + "\\mr303_data";
-        app.smartMediaDir = exeDir + "\\smartmedia";
+        std::string userBaseDir = getWritableAppBaseDirUtf8();
+        app.dataDir = userBaseDir + "\\mr303_data";
+        app.smartMediaDir = userBaseDir + "\\smartmedia";
         app.midiMapPath = app.dataDir + "\\mr303_midi_map.ini";
         app.machine.setSmartMediaDir(app.smartMediaDir);
-        app.machine.loadStateFromDir(app.dataDir);
+        // Always launch completely empty (zero preloaded samples); user can recall saved state via File -> Reload Saved State!
         app.midiMapper.loadFromFile(app.midiMapPath);
 
         if (!loadEmbeddedAssets(app)) {
-            MessageBoxW(nullptr, L"Failed to load MR303 Blender visual assets.", L"Recko — Mr. MR303", MB_OK | MB_ICONERROR);
+            MessageBoxW(nullptr, L"Failed to load MR303 Blender visual assets.", L"RECKO — Mr. Recko MR303", MB_OK | MB_ICONERROR);
             if (app.bgBrush) DeleteObject(app.bgBrush);
             if (app.menuFont) DeleteObject(app.menuFont);
             g_app = nullptr;
@@ -1590,11 +1607,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
         app.dibInfo.bmiHeader.biBitCount = 32;
         app.dibInfo.bmiHeader.biCompression = BI_RGB;
 
+        HICON hAppIcon = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED));
+        HICON hAppIconSm = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 16, 16, LR_SHARED));
+
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
         wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
         wc.lpfnWndProc = wndProc;
         wc.hInstance = hInst;
+        wc.hIcon = hAppIcon;
+        wc.hIconSm = hAppIconSm ? hAppIconSm : hAppIcon;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.hbrBackground = app.bgBrush;
         wc.lpszClassName = L"MrReckoMR303Window";
@@ -1613,7 +1635,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
 
         HWND hwnd = CreateWindowExW(
             WS_EX_ACCEPTFILES, wc.lpszClassName,
-            L"Recko — Mr. MR303",
+            L"RECKO — Mr. Recko MR303",
             style, CW_USEDEFAULT, CW_USEDEFAULT,
             winRect.right - winRect.left, winRect.bottom - winRect.top,
             nullptr, nullptr, hInst, nullptr);

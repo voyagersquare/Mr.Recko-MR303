@@ -1,8 +1,40 @@
+#include <winver.h>
 #include "resource.h"
+
+IDI_APP_ICON ICON "../../assets/recko_mr303.ico"
 
 #ifdef MR303_EMBED_MANIFEST
 IDR_MANIFEST 24 "mr303.manifest"
 #endif
+
 IDR_PNG_BASE RCDATA "../../assets/sp303_base.png"
 IDR_PNG_LIT  RCDATA "../../assets/sp303_lit.png"
 IDR_PNG_KNOB RCDATA "../../assets/knob_strip.png"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 1,5,0,0
+ PRODUCTVERSION 1,5,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "Recko"
+            VALUE "FileDescription",  "RECKO — Mr. Recko MR303 Standalone Sampler"
+            VALUE "FileVersion",      "1.5.0.0"
+            VALUE "InternalName",     "MrRecko-MR303"
+            VALUE "OriginalFilename", "MrRecko-MR303.exe"
+            VALUE "ProductName",      "Mr. Recko MR303"
+            VALUE "ProductVersion",   "1.5.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

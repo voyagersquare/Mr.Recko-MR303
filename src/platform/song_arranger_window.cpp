@@ -12,6 +12,7 @@
 #include <dwmapi.h>
 
 #include "platform/song_arranger_window.h"
+#include "platform/resource.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -259,8 +260,8 @@ void paintArranger(ArrangerCtx& ctx, HDC hdc) {
     SetBkMode(mem, TRANSPARENT);
     HGDIOBJ oldF = SelectObject(mem, ctx.fontTitle);
     SetTextColor(mem, COL_INK_DARK);
-    RECT hdrL{ hdr.left + 16, hdr.top, hdr.left + 420, hdr.bottom };
-    DrawTextW(mem, L"RECKO  Mr. MR303  —  SONG ARRANGER", -1, &hdrL, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    RECT hdrL{ hdr.left + 16, hdr.top, hdr.left + 480, hdr.bottom };
+    DrawTextW(mem, L"RECKO  •  Mr. Recko MR303  —  SONG ARRANGER", -1, &hdrL, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     // Red BOSS badge on right side of header
     RECT badge{ hdr.right - 210, hdr.top + 6, hdr.right - 16, hdr.bottom - 6 };
@@ -702,11 +703,15 @@ void openSongArrangerWindow(void* parentHwnd, mr303::SP303Machine* machine,
     static bool classReg = false;
     const wchar_t* kCls = L"MrReckoSongArrangerWindow";
     if (!classReg) {
+        HICON hIco = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED));
+        HICON hIcoSm = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 16, 16, LR_SHARED));
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
         wc.style = CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc = arrangerWndProc;
         wc.hInstance = hInst;
+        wc.hIcon = hIco;
+        wc.hIconSm = hIcoSm ? hIcoSm : hIco;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.hbrBackground = nullptr;
         wc.lpszClassName = kCls;
@@ -751,7 +756,7 @@ void openSongArrangerWindow(void* parentHwnd, mr303::SP303Machine* machine,
     }
 
     HWND hwnd = CreateWindowExW(
-        0, kCls, L"Recko — Mr. MR303  •  Song Arranger (256 Steps)",
+        0, kCls, L"RECKO — Mr. Recko MR303  •  Song Arranger (256 Steps)",
         style, posX, posY, winW, winH,
         parent, nullptr, hInst, nullptr);
     ctx->hwnd = hwnd;

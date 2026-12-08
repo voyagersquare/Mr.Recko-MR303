@@ -84,6 +84,7 @@ public:
     bool isInternalProtect() const { return internalProtect_; }
     void setUnlimitedMemory(bool unlimited) { unlimitedMemory_ = unlimited; }
     bool isUnlimitedMemory() const { return unlimitedMemory_; }
+    void clearAllData();
     void resetFactoryData();
     void setSmartMediaDir(const std::string& dirPath);
     bool importCardFolderWavs(int destBank0to3);

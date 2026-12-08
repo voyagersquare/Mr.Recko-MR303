@@ -32,7 +32,7 @@ namespace mr303::platform {
 
 namespace {
 
-// ---- Theme palette (matches Recko Mr. MR303 dark chassis + warm SP-303 amber/crimson) ----
+// ---- Theme palette (matches RECKO — Mr. Recko MR303 dark chassis + warm SP-303 amber/crimson) ----
 constexpr COLORREF kColBg        = RGB(22, 23, 25);
 constexpr COLORREF kColPanel     = RGB(30, 32, 36);
 constexpr COLORREF kColListBg    = RGB(17, 18, 21);
@@ -1182,7 +1182,7 @@ bool openSampleBrowserDialog(HWND owner,
     }
 
     wchar_t title[128]{};
-    std::swprintf(title, 128, L"Recko Mr. MR303 — Sample Browser & Waveform Preview (Pad %lc%d)",
+    std::swprintf(title, 128, L"RECKO — Mr. Recko MR303 — Sample Browser & Waveform Preview (Pad %lc%d)",
                   static_cast<wchar_t>(L'A' + st.targetBank), st.targetPad + 1);
 
     if (owner) EnableWindow(owner, FALSE);
@@ -1279,7 +1279,7 @@ bool openPadMarkWaveformDialog(HWND owner,
     }
 
     wchar_t title[128]{};
-    std::swprintf(title, 128, L"Recko Mr. MR303 — Precision MARK / Start-End Editor (Pad %lc%d)",
+    std::swprintf(title, 128, L"RECKO — Mr. Recko MR303 — Precision MARK / Start-End Editor (Pad %lc%d)",
                   static_cast<wchar_t>(L'A' + st.bank), st.pad + 1);
 
     if (owner) EnableWindow(owner, FALSE);
