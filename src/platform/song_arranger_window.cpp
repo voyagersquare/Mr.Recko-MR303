@@ -259,8 +259,8 @@ void paintArranger(ArrangerCtx& ctx, HDC hdc) {
     SetBkMode(mem, TRANSPARENT);
     HGDIOBJ oldF = SelectObject(mem, ctx.fontTitle);
     SetTextColor(mem, COL_INK_DARK);
-    RECT hdrL{ hdr.left + 16, hdr.top, hdr.left + 320, hdr.bottom };
-    DrawTextW(mem, L"MR-303  SONG ARRANGER", -1, &hdrL, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    RECT hdrL{ hdr.left + 16, hdr.top, hdr.left + 420, hdr.bottom };
+    DrawTextW(mem, L"RECKO  Mr. MR303  —  SONG ARRANGER", -1, &hdrL, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     // Red BOSS badge on right side of header
     RECT badge{ hdr.right - 210, hdr.top + 6, hdr.right - 16, hdr.bottom - 6 };
@@ -751,7 +751,7 @@ void openSongArrangerWindow(void* parentHwnd, mr303::SP303Machine* machine,
     }
 
     HWND hwnd = CreateWindowExW(
-        0, kCls, L"Mr.Recko MR-303 — Song Arranger (256 Steps)",
+        0, kCls, L"Recko — Mr. MR303  •  Song Arranger (256 Steps)",
         style, posX, posY, winW, winH,
         parent, nullptr, hInst, nullptr);
     ctx->hwnd = hwnd;

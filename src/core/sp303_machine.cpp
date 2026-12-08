@@ -315,9 +315,80 @@ int SP303Machine::quantizeTick(int rawTick, int totalTicks) const {
     return ((q % totalTicks) + totalTicks) % totalTicks;
 }
 
+void SP303Machine::setHostSampleRate(double sr) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    double clamped = std::clamp(sr, 8000.0, 192000.0);
+    if (std::fabs(clamped - hostSampleRate_) > 0.5) {
+        hostSampleRate_ = clamped;
+        fx_.setSampleRate(static_cast<float>(hostSampleRate_));
+    }
+}
+
+int SP303Machine::snapFrameToZeroCrossing(const SampleSlot& slot, int targetFrame, int radiusFrames) {
+    const int total = slot.totalFrames();
+    if (!slot.hasData || total <= 2) return std::clamp(targetFrame, 0, total);
+    targetFrame = std::clamp(targetFrame, 0, total);
+    if (targetFrame == 0 || targetFrame == total) return targetFrame;
+
+    auto sampleAt = [&](int idx) -> float {
+        idx = std::clamp(idx, 0, total - 1);
+        float l = slot.left[idx];
+        if (slot.isStereo && static_cast<int>(slot.right.size()) == total) {
+            return 0.5f * (l + slot.right[idx]);
+        }
+        return l;
+    };
+
+    const int lo = std::max(1, targetFrame - radiusFrames);
+    const int hi = std::min(total - 1, targetFrame + radiusFrames);
+    int bestFrame = targetFrame;
+    int bestDist = radiusFrames + 1;
+    float bestMag = 1e9f;
+
+    for (int i = lo; i <= hi; ++i) {
+        float prev = sampleAt(i - 1);
+        float curr = sampleAt(i);
+        // True zero crossing or silence floor
+        if ((prev <= 0.0f && curr >= 0.0f) || (prev >= 0.0f && curr <= 0.0f)) {
+            int cand = (std::fabs(prev) < std::fabs(curr)) ? (i - 1) : i;
+            int dist = std::abs(cand - targetFrame);
+            float mag = std::fabs(sampleAt(cand));
+            if (dist < bestDist || (dist == bestDist && mag < bestMag)) {
+                bestDist = dist;
+                bestMag = mag;
+                bestFrame = cand;
+            }
+        }
+    }
+    return bestFrame;
+}
+
+int SP303Machine::computePreciseMarkFrame(int padIdx, const SampleSlot& s) const {
+    double playFrame = 0.0;
+    bool isRev = false;
+    if (!voices_.currentPadPlayheadInfo(padIdx, playFrame, isRev)) {
+        return isRev ? 0 : s.totalFrames();
+    }
+    // Sub-block real-time latency interpolation:
+    // If pressed during a live audio callback window (0.5ms .. blockDuration), interpolate exact
+    // audible frame inside the current hardware buffer instead of quantizing to block end!
+    if (hasBlockSteadyTime_ && lastBlockFrames_ > 0 && lastBlockFrames_ <= 2048 && hostSampleRate_ > 0.0) {
+        double blockDur = static_cast<double>(lastBlockFrames_) / hostSampleRate_;
+        double sinceBlock = std::chrono::duration<double>(std::chrono::steady_clock::now() - lastBlockSteadyTime_).count();
+        if (sinceBlock >= 0.0004 && sinceBlock <= blockDur) {
+            double remainingSec = blockDur - sinceBlock;
+            double offsetFrames = remainingSec * static_cast<double>(s.sampleRate);
+            playFrame += isRev ? offsetFrames : -offsetFrames;
+        }
+    }
+    int raw = std::clamp(static_cast<int>(std::round(playFrame)), 0, s.totalFrames());
+    int snapRadius = std::max(16, s.sampleRate / 700); // ~1.4 ms anti-click zero-crossing snap
+    return snapFrameToZeroCrossing(s, raw, snapRadius);
+}
+
 void SP303Machine::fireMetronomeClick(bool downbeat) {
     metroClickFreq_ = downbeat ? 1560.0f : 1040.0f;
-    metroClickSamplesLeft_ = static_cast<int>(0.022 * kSampleRate);
+    metroClickSamplesLeft_ = std::max(1, static_cast<int>(0.022 * hostSampleRate_));
     metroClickPhase_ = 0.f;
 }
 
@@ -359,8 +430,8 @@ void SP303Machine::finishSampling(bool autoPlay) {
             int beats = std::max(1, static_cast<int>(std::floor(dur / secPerBeat)));
             int endF = std::clamp(static_cast<int>(std::round(beats * secPerBeat * dst.sampleRate)),
                                   std::min(dst.totalFrames(), dst.sampleRate / 10), dst.totalFrames());
-            dst.endFrame = endF;
-            dst.markActive = (endF < dst.totalFrames());
+            dst.endFrame = snapFrameToZeroCrossing(dst, endF, std::max(16, dst.sampleRate / 700));
+            dst.markActive = (dst.endFrame < dst.totalFrames());
             dst.originalBpm = recPreBpm_;
         } else {
             dst.markActive = false;
@@ -386,22 +457,23 @@ void SP303Machine::finishSampling(bool autoPlay) {
 }
 
 void SP303Machine::handleTapTempo() {
-    double now = elapsedSec_;
-    if (tapCount_ > 0 && (now - tapTimes_[tapCount_ - 1]) > 2.2) {
-        tapCount_ = 0;
+    auto now = std::chrono::steady_clock::now();
+    if (tapCount_ > 0) {
+        double gap = std::chrono::duration<double>(now - tapTimesSteady_[tapCount_ - 1]).count();
+        if (gap > 2.2) tapCount_ = 0;
     }
     if (tapCount_ < 4) {
-        tapTimes_[tapCount_++] = now;
+        tapTimesSteady_[tapCount_++] = now;
     } else {
-        tapTimes_[0] = tapTimes_[1];
-        tapTimes_[1] = tapTimes_[2];
-        tapTimes_[2] = tapTimes_[3];
-        tapTimes_[3] = now;
+        tapTimesSteady_[0] = tapTimesSteady_[1];
+        tapTimesSteady_[1] = tapTimesSteady_[2];
+        tapTimesSteady_[2] = tapTimesSteady_[3];
+        tapTimesSteady_[3] = now;
     }
-    if (tapCount_ >= 4) {
-        double avgInterval = ((tapTimes_[1] - tapTimes_[0]) +
-                              (tapTimes_[2] - tapTimes_[1]) +
-                              (tapTimes_[3] - tapTimes_[2])) / 3.0;
+    // Start estimating immediately from 2+ taps, averaging up to the last 4 taps for rock-solid precision!
+    if (tapCount_ >= 2) {
+        double totalSpan = std::chrono::duration<double>(tapTimesSteady_[tapCount_ - 1] - tapTimesSteady_[0]).count();
+        double avgInterval = totalSpan / static_cast<double>(tapCount_ - 1);
         if (avgInterval > 0.25 && avgInterval < 1.6) {
             float bpm = std::clamp(static_cast<float>(std::round(60.0 / avgInterval)), 40.0f, 200.0f);
             if (mode_ == MachineMode::SampleStandbyArmed) {
@@ -1082,7 +1154,7 @@ void SP303Machine::onButtonDown(int controlId) {
                 mode_ = MachineMode::Normal;
                 return;
             }
-            if (controlId == ui::BTN_TAP_TEMPO && patternSelectMode_) {
+            if (controlId == ui::BTN_TAP_TEMPO) {
                 handleTapTempo();
                 return;
             }
@@ -1183,9 +1255,16 @@ void SP303Machine::onButtonDown(int controlId) {
                     voices_.triggerPad(gPad, samples_[gPad], 1.0f, false, false);
                     PatternSlot& ptn = patterns_[recPatternIdx_];
                     if (static_cast<int>(ptn.events.size()) < kMaxPatternNotes) {
-                        int qTick = quantizeTick(static_cast<int>(std::round(seqTickPos_)), ptn.totalTicks());
+                        int totalT = std::max(1, ptn.totalTicks());
+                        int curTick = static_cast<int>(std::floor(seqTickPos_)) % totalT;
+                        int qTick = quantizeTick(static_cast<int>(std::round(seqTickPos_)), totalT);
                         ptn.events.push_back(PatternEvent{qTick, static_cast<uint8_t>(gPad), true, 127});
                         ptn.hasData = true;
+                        // Prevent immediate double-trigger if quantized forward onto an upcoming tick in this pass
+                        int forwardDist = (qTick - curTick + totalT) % totalT;
+                        if (forwardDist > 0 && forwardDist <= kPPQN) {
+                            recPassSkipEvents_.push_back(RecordedSkipEvent{qTick, static_cast<uint8_t>(gPad)});
+                        }
                     }
                 }
             }
@@ -1313,43 +1392,57 @@ void SP303Machine::onButtonDown(int controlId) {
         return;
     }
 
-    // MARK button (manual p. 38-39: live Start & End Point marking)
+    // MARK button (precision sub-block + zero-crossing live Start & End Point marking!)
     if (controlId == ui::BTN_MARK && !patternSelectMode_) {
         if (currentPad_ >= 0 && currentPad_ < kTotalPads && samples_[currentPad_].hasData) {
             SampleSlot& s = samples_[currentPad_];
+            const int total = s.totalFrames();
+            const int minGap = std::min(total, std::max(1, s.sampleRate / 50)); // 20 ms tight drum chop precision
             if (!markWaitingEnd_) {
                 if (s.markActive) {
                     // Clear existing mark to re-do (manual p. 39)
                     s.markActive = false;
                     s.startFrame = 0;
-                    s.endFrame = s.totalFrames();
+                    s.endFrame = total;
+                    s.originalBpm = estimateBpmFromDuration(s.durationSeconds());
+                    showTempDisplay("CLr", 0.7);
                     return;
                 }
                 if (voices_.isPadPlaying(currentPad_)) {
-                    double curSec = voices_.currentPadPlayheadSec(currentPad_, s);
-                    int minGap = std::max(1, s.sampleRate / 10);
-                    markTempStartFrame_ = std::clamp(static_cast<int>(curSec * s.sampleRate),
-                                                     0, std::max(0, s.totalFrames() - minGap));
+                    int exactFrame = computePreciseMarkFrame(currentPad_, s);
+                    markTempStartFrame_ = std::clamp(exactFrame, 0, std::max(0, total - minGap));
                     markWaitingEnd_ = true;
-                    showTempDisplay("---", 1.5);
+                    showTempDisplay("St.", 0.45);
                 } else {
                     // Pad is stopped and unmarked: start playing from 0 so user can click MARK for Start & End!
                     voices_.triggerPad(currentPad_, s, 1.0f, false, true);
+                    showTempDisplay("---", 0.9);
                 }
             } else {
-                int minGap = std::max(1, s.sampleRate / 10);
-                int endF = s.totalFrames();
+                int endF = total;
+                int startF = markTempStartFrame_;
                 if (voices_.isPadPlaying(currentPad_)) {
-                    double curSec = voices_.currentPadPlayheadSec(currentPad_, s);
-                    endF = std::clamp(static_cast<int>(curSec * s.sampleRate),
-                                      std::min(s.totalFrames(), markTempStartFrame_ + minGap),
-                                      s.totalFrames());
+                    int exactFrame = computePreciseMarkFrame(currentPad_, s);
+                    if (s.reverseMode && exactFrame < startF) {
+                        // In Reverse mode, playhead moves backwards -> swap cleanly
+                        endF = startF;
+                        startF = exactFrame;
+                    } else if (s.loopMode && exactFrame < startF) {
+                        // Wrapped around loop boundary -> keep full tail from Start Point
+                        endF = total;
+                    } else {
+                        endF = exactFrame;
+                    }
                 }
-                s.startFrame = markTempStartFrame_;
+                startF = std::clamp(startF, 0, std::max(0, total - minGap));
+                endF = std::clamp(endF, std::min(total, startF + minGap), total);
+                s.startFrame = startF;
                 s.endFrame = endF;
-                s.markActive = (s.startFrame > 0 || s.endFrame < s.totalFrames());
-                s.originalBpm = estimateBpmFromDuration(static_cast<double>(s.playEnd() - s.playStart()) / s.sampleRate);
+                s.markActive = (s.startFrame > 0 || s.endFrame < total);
+                s.originalBpm = estimateBpmFromDuration(static_cast<double>(std::max(1, s.playEnd() - s.playStart())) / s.sampleRate);
                 markWaitingEnd_ = false;
+                // Stop playback immediately at End Point so user hears the exact cut!
+                voices_.stopPad(currentPad_);
                 char buf[8]; std::snprintf(buf, sizeof(buf), "%3d", static_cast<int>(std::round(s.originalBpm)));
                 showTempDisplay(buf, 1.4);
             }
@@ -1377,17 +1470,15 @@ void SP303Machine::onButtonDown(int controlId) {
         return;
     }
 
-    // TIME/BPM button
+    // TIME/BPM button (always accessible for pattern/song BPM or current pad Time Modify!)
     if (controlId == ui::BTN_TIME_BPM) {
-        if (patternSelectMode_ || (currentPad_ >= 0 && currentPad_ < kTotalPads && samples_[currentPad_].hasData)) {
-            mode_ = MachineMode::EditTimeBpm;
-        }
+        mode_ = MachineMode::EditTimeBpm;
         return;
     }
 
-    // TAP TEMPO button
+    // TAP TEMPO button (works in Normal, Pattern, and Song modes!)
     if (controlId == ui::BTN_TAP_TEMPO) {
-        if (patternSelectMode_ || patternPlaying_) handleTapTempo();
+        handleTapTempo();
         return;
     }
 
@@ -1564,7 +1655,7 @@ void SP303Machine::onKnobChanged(int knobId, float norm01) {
         }
     }
 
-    // Edit START / END / LEVEL (manual p. 38 & 40 — LIVE real-time Start & End Point updates!)
+    // Edit START / END / LEVEL (LIVE real-time Start & End Point updates + zero-crossing snap + auto-audition!)
     if (mode_ == MachineMode::EditStartEndLevel) {
         if (ctrlIdx == 2) {
             if (currentPad_ == kExtSourcePad) {
@@ -1579,7 +1670,8 @@ void SP303Machine::onKnobChanged(int knobId, float norm01) {
         if (currentPad_ >= 0 && currentPad_ < kTotalPads && samples_[currentPad_].hasData) {
             SampleSlot& s = samples_[currentPad_];
             const int total = s.totalFrames();
-            const int minGap = std::min(total, std::max(1, s.sampleRate / 10)); // 100 ms min gap (manual p. 40)
+            const int minGap = std::min(total, std::max(1, s.sampleRate / 50)); // 20 ms tight drum chop precision
+            const int snapRad = std::max(16, s.sampleRate / 700); // ~1.4 ms zero-crossing snap
 
             if (!editWasMarked_) {
                 // Full-sample interactive Start/End trimming when no MARK was set beforehand!
@@ -1588,13 +1680,15 @@ void SP303Machine::onKnobChanged(int knobId, float norm01) {
                 if (ctrlIdx == 0) {
                     editTouchedStart_ = true;
                     int maxStart = std::max(0, curEnd - minGap);
-                    curStart = std::clamp(static_cast<int>(std::round(norm01 * static_cast<double>(maxStart))), 0, maxStart);
+                    int raw = std::clamp(static_cast<int>(std::round(norm01 * static_cast<double>(maxStart))), 0, maxStart);
+                    curStart = std::clamp(snapFrameToZeroCrossing(s, raw, snapRad), 0, maxStart);
                     char buf[8]; std::snprintf(buf, sizeof(buf), "%3d", static_cast<int>(std::round(norm01 * 99.f)));
                     showTempDisplay(buf, 1.0);
                 } else if (ctrlIdx == 1) {
                     editTouchedEnd_ = true;
                     int minEnd = std::min(total, curStart + minGap);
-                    curEnd = std::clamp(minEnd + static_cast<int>(std::round(norm01 * static_cast<double>(total - minEnd))), minEnd, total);
+                    int raw = std::clamp(minEnd + static_cast<int>(std::round(norm01 * static_cast<double>(total - minEnd))), minEnd, total);
+                    curEnd = std::clamp(snapFrameToZeroCrossing(s, raw, snapRad), minEnd, total);
                     char buf[8]; std::snprintf(buf, sizeof(buf), "%3d", std::clamp(static_cast<int>(std::round(norm01 * 100.f)), 1, 100));
                     showTempDisplay(buf, 1.0);
                 }
@@ -1618,6 +1712,8 @@ void SP303Machine::onKnobChanged(int knobId, float norm01) {
                 int newEnd   = editOrigEndFrame_   + (editTouchedEnd_   ? editFineOffsetEnd_   : 0);
                 newStart = std::clamp(newStart, 0, std::max(0, total - minGap));
                 newEnd   = std::clamp(newEnd, std::min(total, newStart + minGap), total);
+                if (ctrlIdx == 0) newStart = std::clamp(snapFrameToZeroCrossing(s, newStart, snapRad), 0, std::max(0, newEnd - minGap));
+                if (ctrlIdx == 1) newEnd   = std::clamp(snapFrameToZeroCrossing(s, newEnd, snapRad), std::min(total, newStart + minGap), total);
                 s.startFrame = newStart;
                 s.endFrame   = newEnd;
                 s.markActive = (s.startFrame > 0 || s.endFrame < total);
@@ -1631,18 +1727,18 @@ void SP303Machine::onKnobChanged(int knobId, float norm01) {
         }
     }
 
-    // Edit TIME / BPM (manual p. 41-43)
+    // Edit TIME / BPM (manual p. 41-43; also adjusts Pattern/Song BPM cleanly!)
     if (mode_ == MachineMode::EditTimeBpm) {
-        if (patternSelectMode_) {
-            if (ctrlIdx == 1) {
-                if (midiClockActive_ && midiSyncMode_ != MidiSyncMode::Off) {
-                    showTempDisplay("---", 1.0);
-                    return;
-                }
-                patternBpm_ = static_cast<float>(knobToPatternBpm(norm01));
-                char buf[8]; std::snprintf(buf, sizeof(buf), "%3d", static_cast<int>(patternBpm_));
-                showTempDisplay(buf, 1.2);
+        const bool editPatternTempo = patternSelectMode_ || patternPlaying_ || songPlaying_ ||
+            (currentPad_ < 0 || currentPad_ >= kTotalPads || !samples_[currentPad_].hasData);
+        if (editPatternTempo && ctrlIdx == 1) {
+            if (midiClockActive_ && midiSyncMode_ != MidiSyncMode::Off) {
+                showTempDisplay("---", 1.0);
+                return;
             }
+            patternBpm_ = static_cast<float>(knobToPatternBpm(norm01));
+            char buf[8]; std::snprintf(buf, sizeof(buf), "%3d", static_cast<int>(patternBpm_));
+            showTempDisplay(buf, 1.2);
             return;
         }
         if (currentPad_ >= 0 && currentPad_ < kTotalPads && samples_[currentPad_].hasData) {
@@ -1695,16 +1791,35 @@ void SP303Machine::onMidiShortMessage(uint8_t status, uint8_t data1, uint8_t dat
     if (!poweredOn_) return;
 
     // System Real-Time Messages (no channel)
-    if (status == 0xF8) { // MIDI Clock (24 PPQN)
+    if (status == 0xF8) { // MIDI Clock (24 PPQN) — microsecond steady_clock 24-clock sliding window!
         if (midiSyncMode_ == MidiSyncMode::Off) return;
-        double dt = elapsedSec_ - lastMidiClockTime_;
-        lastMidiClockTime_ = elapsedSec_;
-        if (dt > 0.005 && dt < 0.15) {
-            if (midiClockPeriodSmooth_ <= 0.0) midiClockPeriodSmooth_ = dt;
-            else midiClockPeriodSmooth_ = midiClockPeriodSmooth_ * 0.85 + dt * 0.15;
-            double bpm = 60.0 / (midiClockPeriodSmooth_ * 24.0);
-            patternBpm_ = std::clamp(static_cast<float>(bpm), 40.0f, 200.0f);
-            midiClockActive_ = true;
+        auto now = std::chrono::steady_clock::now();
+        if (hasMidiClockSteady_) {
+            double dt = std::chrono::duration<double>(now - lastMidiClockSteady_).count();
+            if (dt > 0.35) {
+                midiClockRingCount_ = 0;
+                midiClockRingHead_ = 0;
+            }
+        }
+        lastMidiClockSteady_ = now;
+        hasMidiClockSteady_ = true;
+
+        midiClockRing_[midiClockRingHead_] = now;
+        midiClockRingHead_ = (midiClockRingHead_ + 1) % 25;
+        if (midiClockRingCount_ < 25) midiClockRingCount_++;
+
+        if (midiClockRingCount_ >= 4) {
+            int spanTicks = midiClockRingCount_ - 1; // up to 24 ticks = 1 exact quarter note!
+            int oldestIdx = (midiClockRingHead_ - midiClockRingCount_ + 25) % 25;
+            double spanSec = std::chrono::duration<double>(now - midiClockRing_[oldestIdx]).count();
+            if (spanSec > 0.01) {
+                double avgTickSec = spanSec / static_cast<double>(spanTicks);
+                double bpm = 60.0 / (avgTickSec * 24.0);
+                if (bpm >= 35.0 && bpm <= 220.0) {
+                    patternBpm_ = std::clamp(static_cast<float>(bpm), 40.0f, 200.0f);
+                    midiClockActive_ = true;
+                }
+            }
         }
         return;
     }
@@ -1785,12 +1900,14 @@ void SP303Machine::setMidiChannel(int ch1to16) {
     midiChannel_ = std::clamp(ch1to16, 1, 16);
 }
 
-// ---- Pattern Sequencer & Timers Advance (sample-accurate!) ----
-void SP303Machine::advanceSequencer(int numFrames) {
-    double dtSec = static_cast<double>(numFrames) / static_cast<double>(kSampleRate);
+// ---- Timers & Count-In Metronome ----
+void SP303Machine::advanceTimersAndMetronome(double dtSec) {
     elapsedSec_ += dtSec;
 
-    if (elapsedSec_ - lastMidiClockTime_ > 0.6) midiClockActive_ = false;
+    if (hasMidiClockSteady_ && midiClockActive_) {
+        double sinceClock = std::chrono::duration<double>(std::chrono::steady_clock::now() - lastMidiClockSteady_).count();
+        if (sinceClock > 0.6) midiClockActive_ = false;
+    }
 
     if (tempDisplayTimer_ > 0.0) {
         tempDisplayTimer_ -= dtSec;
@@ -1831,6 +1948,7 @@ void SP303Machine::advanceSequencer(int numFrames) {
                 mode_ = MachineMode::PatternRecActive;
                 seqTickPos_ = 0.0;
                 seqLastTickInt_ = -1;
+                recPassSkipEvents_.clear();
                 fireMetronomeClick(true);
             } else {
                 fireMetronomeClick(false);
@@ -1838,8 +1956,16 @@ void SP303Machine::advanceSequencer(int numFrames) {
         }
         return;
     }
+}
 
-    // Pattern Playback, Song Arranger Playback, OR Pattern Active Loop Recording!
+// ---- TRUE Sample-Accurate Pattern & 256-Step Song Sequencer (0.02 ms precision!) ----
+void SP303Machine::advanceSequencerOneSample() {
+    if (mode_ == MachineMode::Booting || mode_ == MachineMode::BusyProgress ||
+        mode_ == MachineMode::PatternRecSelectPad || mode_ == MachineMode::PatternRecStandby ||
+        mode_ == MachineMode::PatternRecCountIn) {
+        return;
+    }
+
     bool isRec = (mode_ == MachineMode::PatternRecActive);
     bool isSong = (!isRec && songPlaying_);
     int activePtnIdx = isRec ? recPatternIdx_ : (patternPlaying_ ? playingPatternIdx_ : -1);
@@ -1848,7 +1974,8 @@ void SP303Machine::advanceSequencer(int numFrames) {
     PatternSlot* ptn = &patterns_[activePtnIdx];
     int totalTicks = std::max(1, ptn->totalTicks());
 
-    double ticksPerSec = beatsPerSec * static_cast<double>(kPPQN);
+    const double dtSec = 1.0 / hostSampleRate_;
+    const double ticksPerSec = (static_cast<double>(patternBpm_) / 60.0) * static_cast<double>(kPPQN);
     double nextTickPos = seqTickPos_ + dtSec * ticksPerSec;
 
     int t0 = seqLastTickInt_ + 1;
@@ -1900,11 +2027,22 @@ void SP303Machine::advanceSequencer(int numFrames) {
                 }
             }
         }
-        // Trigger recorded events at this tick
+        // Trigger recorded events at this exact sample tick
         for (const auto& ev : ptn->events) {
             if (ev.tick == wrapped && ev.padIndex < kTotalPads) {
                 if (ev.isNoteOn) {
-                    if (samples_[ev.padIndex].hasData) {
+                    // Check forward-quantize skip guard so freshly recorded notes never flam/double-trigger!
+                    bool skipNow = false;
+                    if (isRec && !recPassSkipEvents_.empty()) {
+                        for (auto it = recPassSkipEvents_.begin(); it != recPassSkipEvents_.end(); ++it) {
+                            if (it->tick == wrapped && it->padIndex == ev.padIndex) {
+                                recPassSkipEvents_.erase(it);
+                                skipNow = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!skipNow && samples_[ev.padIndex].hasData) {
                         voices_.triggerPad(ev.padIndex, samples_[ev.padIndex],
                                            static_cast<float>(ev.velocity) / 127.0f,
                                            false, false);
@@ -1921,25 +2059,33 @@ void SP303Machine::advanceSequencer(int numFrames) {
     if (seqTickPos_ < 0.0) seqTickPos_ += static_cast<double>(totalTicks);
 }
 
-// ---- Main 44.1 kHz Stereo Duplex Audio Callback ----
+// ---- Main Stereo Duplex Audio Callback (supports 44.1 / 48 / 88.2 / 96 kHz!) ----
 void SP303Machine::processAudioBlock(const float* inInterleaved, float* outInterleaved, int numFrames, int inChannels) {
     std::lock_guard<std::mutex> lock(mutex_);
+    lastBlockSteadyTime_ = std::chrono::steady_clock::now();
+    hasBlockSteadyTime_ = true;
+    lastBlockFrames_ = numFrames;
+
     if (!poweredOn_ || mode_ == MachineMode::PowerOff) {
         std::memset(outInterleaved, 0, sizeof(float) * numFrames * 2);
         return;
     }
 
-    advanceSequencer(numFrames);
+    const double sr = hostSampleRate_;
+    advanceTimersAndMetronome(static_cast<double>(numFrames) / sr);
     fx_.setSyncBpm(computeSyncBpm());
 
     float masterVol = knobs_[ui::KNOB_VOLUME];
-    // Logarithmic BOSS volume taper
+    // Logarithmic volume taper
     float volGain = (masterVol <= 0.005f) ? 0.0f : (masterVol * masterVol * 1.15f);
     bool fxActive = (activeEffect_ != EffectType::None);
 
     float blockPeak = 0.0f;
 
     for (int i = 0; i < numFrames; ++i) {
+        // 0. Advance Pattern / Song Sequencer sample-accurately (zero buffer-size jitter!)
+        advanceSequencerOneSample();
+
         // 1. Capture live external audio input (Line/Mic)
         float inL = 0.f, inR = 0.f;
         if (inInterleaved && inChannels > 0) {
@@ -1956,7 +2102,7 @@ void SP303Machine::processAudioBlock(const float* inInterleaved, float* outInter
 
         // 2. Render polyphonic sampler voices into dry & fx buses
         float dryL = 0.f, dryR = 0.f, fxL = 0.f, fxR = 0.f;
-        voices_.renderFrame(samples_, fxActive, fxAllPads_, patternBpm_, dryL, dryR, fxL, fxR);
+        voices_.renderFrame(samples_, fxActive, fxAllPads_, patternBpm_, dryL, dryR, fxL, fxR, sr);
 
         // 3. Mix EXT SOURCE (or monitor input during Sampling Standby/Active)
         bool monitoringInput = extSourceActive_ ||
@@ -2004,15 +2150,16 @@ void SP303Machine::processAudioBlock(const float* inInterleaved, float* outInter
             blockPeak = std::max(blockPeak, std::max(std::fabs(capL), std::fabs(capR)));
 
             int targetSr = gradeSampleRate(recGrade_);
-            // Anti-alias pre-filter for Long (22.05k) and Lo-Fi (11.025k)
-            if (targetSr < kSampleRate) {
-                float alpha = (recGrade_ == SamplingGrade::Long) ? 0.55f : 0.28f;
+            // Anti-alias pre-filter when downsampling from host rate to target grade rate
+            if (static_cast<double>(targetSr) < sr) {
+                float ratio = static_cast<float>(targetSr / sr);
+                float alpha = std::clamp(ratio * 0.95f, 0.08f, 0.70f);
                 recLpStateL_ += alpha * (capL - recLpStateL_);
                 recLpStateR_ += alpha * (capR - recLpStateR_);
                 capL = recLpStateL_;
                 capR = recLpStateR_;
             }
-            recDecimAccum_ += static_cast<double>(targetSr) / static_cast<double>(kSampleRate);
+            recDecimAccum_ += static_cast<double>(targetSr) / sr;
             if (recDecimAccum_ >= 1.0) {
                 recDecimAccum_ -= 1.0;
                 // Check memory remaining ("FuL" stops sampling automatically, manual p. 16 & 69!)
@@ -2035,8 +2182,8 @@ void SP303Machine::processAudioBlock(const float* inInterleaved, float* outInter
 
         // 6. Add Pattern Sequencer Metronome Click (not captured into resampling)
         if (metroClickSamplesLeft_ > 0) {
-            metroClickPhase_ += kTwoPi * metroClickFreq_ / static_cast<float>(kSampleRate);
-            float env = static_cast<float>(metroClickSamplesLeft_) / (0.022f * kSampleRate);
+            metroClickPhase_ += kTwoPi * metroClickFreq_ / static_cast<float>(sr);
+            float env = static_cast<float>(metroClickSamplesLeft_) / static_cast<float>(0.022 * sr);
             float click = std::sin(metroClickPhase_) * env * metronomeLevel_ * 0.45f;
             sumL += click;
             sumR += click;
@@ -2046,6 +2193,33 @@ void SP303Machine::processAudioBlock(const float* inInterleaved, float* outInter
         // 7. Authentic SP-303 20-bit DAC warm soft limiter + master VOLUME knob
         float outL = std::tanh(sumL * 0.92f) * volGain;
         float outR = std::tanh(sumR * 0.92f) * volGain;
+
+        // 8. Mix Built-in Sample Browser / Waveform Audition Player (works seamlessly on WASAPI & exclusive ASIO!)
+        if (audition_.playing && !audition_.left.empty()) {
+            const int n = static_cast<int>(audition_.left.size());
+            const int s0 = std::clamp(audition_.startFrame, 0, std::max(0, n - 1));
+            const int s1 = std::clamp(audition_.endFrame, s0 + 1, n);
+            if (audition_.playPos >= static_cast<double>(s1)) {
+                if (audition_.loop) {
+                    audition_.playPos = static_cast<double>(s0);
+                } else {
+                    audition_.playing = false;
+                }
+            }
+            if (audition_.playing) {
+                int i0 = std::clamp(static_cast<int>(audition_.playPos), 0, n - 1);
+                int i1 = std::min(i0 + 1, n - 1);
+                float frac = static_cast<float>(audition_.playPos - i0);
+                float aL = audition_.left[i0] + frac * (audition_.left[i1] - audition_.left[i0]);
+                float aR = (audition_.right.size() == audition_.left.size())
+                               ? (audition_.right[i0] + frac * (audition_.right[i1] - audition_.right[i0]))
+                               : aL;
+                outL = std::clamp(outL + aL * audition_.gain, -1.f, 1.f);
+                outR = std::clamp(outR + aR * audition_.gain, -1.f, 1.f);
+                audition_.playPos += static_cast<double>(audition_.sampleRate) / sr;
+            }
+        }
+
         blockPeak = std::max(blockPeak, std::max(std::fabs(sumL), std::fabs(sumR)));
 
         outInterleaved[i * 2]     = outL;
@@ -2068,10 +2242,110 @@ void SP303Machine::processAudioBlock(const float* inInterleaved, float* outInter
         peakMeter_ = 1.0f;
         peakHoldTimer_ = 0.09f;
     } else if (peakHoldTimer_ > 0.f) {
-        peakHoldTimer_ -= static_cast<float>(numFrames) / static_cast<float>(kSampleRate);
+        peakHoldTimer_ -= static_cast<float>(numFrames) / static_cast<float>(sr);
     } else {
         peakMeter_ *= 0.80f;
     }
+}
+
+// ---- Built-in Sample Browser & Waveform Audition Player ----
+void SP303Machine::startAudition(std::vector<float> left, std::vector<float> right, int sampleRate,
+                                 bool loop, int startFrame, int endFrame) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (left.empty()) {
+        audition_.playing = false;
+        return;
+    }
+    const int n = static_cast<int>(left.size());
+    audition_.left = std::move(left);
+    audition_.right = std::move(right);
+    audition_.sampleRate = std::clamp(sampleRate, 8000, 192000);
+    audition_.startFrame = std::clamp(startFrame, 0, std::max(0, n - 1));
+    audition_.endFrame = (endFrame <= audition_.startFrame || endFrame > n) ? n : endFrame;
+    audition_.playPos = static_cast<double>(audition_.startFrame);
+    audition_.loop = loop;
+    audition_.playing = true;
+}
+
+void SP303Machine::stopAudition() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    audition_.playing = false;
+}
+
+void SP303Machine::seekAudition(int frame) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (audition_.left.empty()) return;
+    int n = static_cast<int>(audition_.left.size());
+    int s0 = std::clamp(audition_.startFrame, 0, std::max(0, n - 1));
+    int s1 = std::clamp(audition_.endFrame, s0 + 1, n);
+    audition_.playPos = static_cast<double>(std::clamp(frame, s0, std::max(s0, s1 - 1)));
+}
+
+void SP303Machine::setAuditionLoop(bool loop) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    audition_.loop = loop;
+}
+
+void SP303Machine::setAuditionGain(float gain01) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    audition_.gain = std::clamp(gain01, 0.0f, 1.25f);
+}
+
+SP303Machine::AuditionState SP303Machine::getAuditionState() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    AuditionState st{};
+    st.playing = audition_.playing;
+    st.loop = audition_.loop;
+    st.currentFrame = static_cast<int>(audition_.playPos);
+    st.totalFrames = static_cast<int>(audition_.left.size());
+    st.sampleRate = audition_.sampleRate;
+    st.gain = audition_.gain;
+    return st;
+}
+
+SP303Machine::PadWaveformSnapshot SP303Machine::getPadWaveformSnapshot(int bank0to3, int pad0to7) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    PadWaveformSnapshot snap{};
+    if (bank0to3 < 0 || bank0to3 >= 4 || pad0to7 < 0 || pad0to7 >= 8) return snap;
+    const SampleSlot& s = samples_[bank0to3 * 8 + pad0to7];
+    if (!s.hasData || s.left.empty()) return snap;
+    snap.hasData = true;
+    snap.isStereo = s.isStereo;
+    snap.sampleRate = s.sampleRate;
+    snap.startFrame = s.playStart();
+    snap.endFrame = s.playEnd();
+    snap.markActive = s.markActive;
+    snap.loopMode = s.loopMode;
+    snap.originalBpm = s.originalBpm;
+    snap.left = s.left;
+    snap.right = s.right;
+    return snap;
+}
+
+bool SP303Machine::setPadStartEnd(int bank0to3, int pad0to7, int startFrame, int endFrame, bool snapZeroCrossing) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (bank0to3 < 0 || bank0to3 >= 4 || pad0to7 < 0 || pad0to7 >= 8) return false;
+    int idx = bank0to3 * 8 + pad0to7;
+    SampleSlot& s = samples_[idx];
+    if (!s.hasData || s.left.empty()) return false;
+    const int total = s.totalFrames();
+    const int minGap = std::min(total, std::max(1, s.sampleRate / 50)); // 20 ms min gap
+    int sf = std::clamp(startFrame, 0, std::max(0, total - minGap));
+    int ef = std::clamp(endFrame, std::min(total, sf + minGap), total);
+    if (snapZeroCrossing) {
+        int rad = std::max(16, s.sampleRate / 700);
+        sf = std::clamp(snapFrameToZeroCrossing(s, sf, rad), 0, std::max(0, ef - minGap));
+        ef = std::clamp(snapFrameToZeroCrossing(s, ef, rad), std::min(total, sf + minGap), total);
+    }
+    s.startFrame = sf;
+    s.endFrame = ef;
+    s.markActive = (sf > 0 || ef < total);
+    s.originalBpm = estimateBpmFromDuration(static_cast<double>(std::max(1, ef - sf)) / s.sampleRate);
+    currentPad_ = idx;
+    activeSampleBank_ = bank0to3;
+    char buf[8]; std::snprintf(buf, sizeof(buf), "%3d", static_cast<int>(std::round(s.originalBpm)));
+    showTempDisplay(buf, 1.3);
+    return true;
 }
 
 // ---- Host Convenience & SmartMedia Persistence ----

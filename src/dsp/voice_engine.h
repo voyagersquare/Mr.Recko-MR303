@@ -35,6 +35,8 @@ public:
     void reset();
     void triggerPad(int padIndex, const SampleSlot& slot, float velocityGain,
                     bool isResampling, bool holdPressed);
+    void triggerPadAtFrame(int padIndex, const SampleSlot& slot, int startFrameOverride,
+                           float velocityGain = 1.0f);
     void releasePad(int padIndex, const SampleSlot& slot);
     void stopPad(int padIndex);
     void stopAll();
@@ -44,11 +46,13 @@ public:
     bool isPadPlaying(int padIndex) const;
     int activeVoiceCount() const;
     double currentPadPlayheadSec(int padIndex, const SampleSlot& slot) const;
+    bool currentPadPlayheadInfo(int padIndex, double& outFrame, bool& outReverse) const;
 
     // Renders all active voices into separate dry and fx stereo buses
     void renderFrame(const std::array<SampleSlot, kTotalPads>& samples,
                      bool effectEnabled, bool fxAllPads, float patternBpm,
-                     float& dryL, float& dryR, float& fxL, float& fxR);
+                     float& dryL, float& dryR, float& fxL, float& fxR,
+                     double hostSampleRate = static_cast<double>(kSampleRate));
 
 private:
     static constexpr int kMaxVoiceSlots = 16; // Extra slots allow smooth 1.5ms release tails

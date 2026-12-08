@@ -7,6 +7,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <commctrl.h>
 #include <commdlg.h>
 #include <dwmapi.h>
 #include <mmsystem.h>
@@ -19,6 +20,7 @@
 #include "miniaudio.h"
 #include "platform/asio_host.h"
 #include "platform/resource.h"
+#include "platform/sample_browser_dialog.h"
 #include "platform/settings_dialog.h"
 #include "platform/song_arranger_window.h"
 #include "ui/sp303_layout.h"
@@ -55,6 +57,7 @@ enum CmdId : UINT {
     IDM_FILE_SETTINGS = 1001,
     IDM_FILE_SONG_ARRANGER,
     IDM_FILE_LOAD_PAD,
+    IDM_FILE_EDIT_MARK_WAVE,
     IDM_FILE_EXPORT_WAV,
     IDM_FILE_EXPORT_TRIM,
     IDM_FILE_RECORD_MASTER,
@@ -84,6 +87,7 @@ enum CmdId : UINT {
     IDM_HELP_ABOUT,
 
     IDM_CTX_LOAD_PAD = 1501,
+    IDM_CTX_EDIT_MARK_WAVE,
     IDM_CTX_EXPORT_FULL,
     IDM_CTX_EXPORT_TRIM,
     IDM_CTX_LEARN_PAD,
@@ -255,7 +259,7 @@ void getClientNormCoords(const AppState& app, HWND hwnd, int mx, int my, float& 
 }
 
 void updateWindowTitle(AppState& app) {
-    std::wstring title = L"Mr.Recko MR-303 — BOSS SP-303 Dr. Sample";
+    std::wstring title = L"Recko — Mr. MR303";
     if (app.backendMode == AudioBackendMode::Asio && app.asioHost.isRunning()) {
         title += L"  [ASIO: " + utf8ToWide(app.asioHost.activeDriverName()) + L"]";
     } else if (app.backendMode == AudioBackendMode::None) {
@@ -448,6 +452,7 @@ bool startAudioEngine(AppState& app, std::string* errOut = nullptr) {
         if (ok) {
             app.requestedSampleRate = static_cast<int>(std::round(app.asioHost.sampleRate()));
             app.requestedBufferSize = app.asioHost.bufferSize();
+            app.machine.setHostSampleRate(app.asioHost.sampleRate());
             if (app.captureSource == CaptureSourceMode::PcSystemAudio) {
                 startLoopbackCapture(app);
             }
@@ -494,6 +499,7 @@ bool startAudioEngine(AppState& app, std::string* errOut = nullptr) {
             if (ma_device_start(&app.audioDev) == MA_SUCCESS) {
                 app.audioDevInit = true;
                 app.audioDuplex = true;
+                app.machine.setHostSampleRate(static_cast<double>(app.audioDev.sampleRate > 0 ? app.audioDev.sampleRate : sr));
                 updateWindowTitle(app);
                 return true;
             }
@@ -515,6 +521,7 @@ bool startAudioEngine(AppState& app, std::string* errOut = nullptr) {
         if (ma_device_start(&app.audioDev) == MA_SUCCESS) {
             app.audioDevInit = true;
             app.audioDuplex = false;
+            app.machine.setHostSampleRate(static_cast<double>(app.audioDev.sampleRate > 0 ? app.audioDev.sampleRate : sr));
             updateWindowTitle(app);
             return true;
         }
@@ -930,20 +937,21 @@ void showTopPopupMenu(AppState& app, int menuIdx, POINT screenPt) {
     HMENU hPop = CreatePopupMenu();
     if (menuIdx == 0) {
         // File menu
-        AppendMenuW(hPop, MF_STRING, IDM_FILE_SETTINGS,      L"&Audio / MIDI Settings...\tCtrl+,");
-        AppendMenuW(hPop, MF_STRING, IDM_FILE_SONG_ARRANGER, L"&Song Arranger (256 Steps — Play / WAV / MP3)...\tCtrl+G");
+        AppendMenuW(hPop, MF_STRING, IDM_FILE_SETTINGS,       L"&Audio / MIDI Settings...\tCtrl+,");
+        AppendMenuW(hPop, MF_STRING, IDM_FILE_SONG_ARRANGER,  L"&Song Arranger (256 Steps — Play / WAV / MP3)...\tCtrl+G");
         AppendMenuW(hPop, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(hPop, MF_STRING, IDM_FILE_LOAD_PAD,    L"&Load Sample to Current Pad...\tCtrl+O");
-        AppendMenuW(hPop, MF_STRING, IDM_FILE_EXPORT_WAV,  L"&Export Current Pad to WAV...");
-        AppendMenuW(hPop, MF_STRING, IDM_FILE_EXPORT_TRIM, L"Export Current Pad (&Trimmed Mark) to WAV...");
+        AppendMenuW(hPop, MF_STRING, IDM_FILE_LOAD_PAD,       L"&Browse && Load Sample to Current Pad (Preview + Waveform)...\tCtrl+O");
+        AppendMenuW(hPop, MF_STRING, IDM_FILE_EDIT_MARK_WAVE, L"Edit Pad &MARK / Start-End (Waveform)...\tCtrl+M");
+        AppendMenuW(hPop, MF_STRING, IDM_FILE_EXPORT_WAV,     L"&Export Current Pad to WAV...");
+        AppendMenuW(hPop, MF_STRING, IDM_FILE_EXPORT_TRIM,    L"Export Current Pad (&Trimmed Mark) to WAV...");
         AppendMenuW(hPop, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(hPop, MF_STRING, IDM_FILE_RECORD_MASTER,
                     app.masterRecorder.isRecording() ? L"■ &Stop Recording Master Output WAV\tCtrl+R"
                                                      : L"● &Record Master Output to WAV...\tCtrl+R");
         AppendMenuW(hPop, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(hPop, MF_STRING, IDM_FILE_SAVE_STATE,    L"&Save SP-303 State\tCtrl+S");
-        AppendMenuW(hPop, MF_STRING, IDM_FILE_LOAD_STATE,    L"Re&load Saved State");
-        AppendMenuW(hPop, MF_STRING, IDM_FILE_RESET_FACTORY, L"Reset Factory Bank A + Demo Pattern");
+        AppendMenuW(hPop, MF_STRING, IDM_FILE_SAVE_STATE,     L"&Save MR303 State\tCtrl+S");
+        AppendMenuW(hPop, MF_STRING, IDM_FILE_LOAD_STATE,     L"Re&load Saved State");
+        AppendMenuW(hPop, MF_STRING, IDM_FILE_RESET_FACTORY,  L"Reset Factory Bank A + Demo Pattern");
         AppendMenuW(hPop, MF_SEPARATOR, 0, nullptr);
 
         HMENU hCard = CreatePopupMenu();
@@ -1044,7 +1052,7 @@ int vkToControlId(WPARAM vk, bool shiftDown) {
 
 void showShortcutsDialog(HWND hwnd) {
     const wchar_t* msg =
-        L"Mr.Recko MR-303 — BOSS SP-303 Dr. Sample Standalone\n\n"
+        L"Recko — Mr. MR303 Standalone Sampler\n\n"
         L"AUDIO / MIDI POSTAVKE (File -> Audio / MIDI Settings ili Ctrl+,):\n"
         L"• Odaberi Audio device type: ASIO ili Windows Audio (WASAPI)\n"
         L"• Odaberi Device (ASIO4ALL, UMC ASIO, Akai MPC ASIO, Focusrite, Steinberg...)\n"
@@ -1322,12 +1330,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 app->contextPadLocal = lp;
                 POINT pt{mx, my}; ClientToScreen(hwnd, &pt);
                 HMENU hPop = CreatePopupMenu();
-                AppendMenuW(hPop, MF_STRING, IDM_CTX_LOAD_PAD,    L"Load Audio File (WAV/AIFF/MP3/FLAC)...");
-                AppendMenuW(hPop, MF_STRING, IDM_CTX_EXPORT_FULL, L"Export Pad as WAV (Full)...");
-                AppendMenuW(hPop, MF_STRING, IDM_CTX_EXPORT_TRIM, L"Export Pad as WAV (Trimmed Start/End)...");
+                AppendMenuW(hPop, MF_STRING, IDM_CTX_LOAD_PAD,       L"Browse && Load Sample (Auto-Preview + Waveform)...");
+                AppendMenuW(hPop, MF_STRING, IDM_CTX_EDIT_MARK_WAVE, L"Edit MARK / Start-End (Waveform)...");
                 AppendMenuW(hPop, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(hPop, MF_STRING, IDM_CTX_LEARN_PAD,   L"MIDI Learn This Pad...");
-                AppendMenuW(hPop, MF_STRING, IDM_CTX_CLEAR_PAD,   L"Clear Pad");
+                AppendMenuW(hPop, MF_STRING, IDM_CTX_EXPORT_FULL,    L"Export Pad as WAV (Full)...");
+                AppendMenuW(hPop, MF_STRING, IDM_CTX_EXPORT_TRIM,    L"Export Pad as WAV (Trimmed Start/End)...");
+                AppendMenuW(hPop, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(hPop, MF_STRING, IDM_CTX_LEARN_PAD,      L"MIDI Learn This Pad...");
+                AppendMenuW(hPop, MF_STRING, IDM_CTX_CLEAR_PAD,      L"Clear Pad");
                 TrackPopupMenu(hPop, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
                 DestroyMenu(hPop);
                 return 0;
@@ -1393,6 +1403,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (ctrl && wParam == VK_OEM_COMMA) { openAudioMidiSettings(*app); return 0; }
             if (ctrl && wParam == 'G') { SendMessageW(hwnd, WM_COMMAND, IDM_FILE_SONG_ARRANGER, 0); return 0; }
             if (ctrl && wParam == 'O') { SendMessageW(hwnd, WM_COMMAND, IDM_FILE_LOAD_PAD, 0); return 0; }
+            if (ctrl && wParam == 'M') { SendMessageW(hwnd, WM_COMMAND, IDM_FILE_EDIT_MARK_WAVE, 0); return 0; }
             if (ctrl && wParam == 'S') { SendMessageW(hwnd, WM_COMMAND, IDM_FILE_SAVE_STATE, 0); return 0; }
             if (ctrl && wParam == 'R') { SendMessageW(hwnd, WM_COMMAND, IDM_FILE_RECORD_MASTER, 0); return 0; }
             int cid = vkToControlId(wParam, shift);
@@ -1424,22 +1435,26 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     app->machine.saveStateToDir(app->dataDir);
                 });
             } else if (cmd == IDM_FILE_LOAD_PAD) {
-                std::string p = openAudioFileDialog(hwnd);
-                if (!p.empty()) {
-                    int cp = (snap.currentPad >= 0 && snap.currentPad < 32) ? snap.currentPad : 0;
+                int cp = (snap.currentPad >= 0 && snap.currentPad < 32) ? snap.currentPad : 0;
+                std::string p;
+                if (mr303::platform::openSampleBrowserDialog(hwnd, app->machine, cp / 8, cp % 8, p) && !p.empty()) {
                     app->machine.loadAudioToPad(cp / 8, cp % 8, p);
                 }
+            } else if (cmd == IDM_FILE_EDIT_MARK_WAVE) {
+                int cp = (snap.currentPad >= 0 && snap.currentPad < 32) ? snap.currentPad : 0;
+                mr303::platform::openPadMarkWaveformDialog(hwnd, app->machine, cp / 8, cp % 8);
             } else if (cmd == IDM_FILE_EXPORT_WAV || cmd == IDM_FILE_EXPORT_TRIM) {
                 int cp = (snap.currentPad >= 0 && snap.currentPad < 32) ? snap.currentPad : 0;
-                wchar_t def[64]; swprintf(def, 64, L"SP303_%c%d.wav", L"ABCD"[cp / 8], (cp % 8) + 1);
-                std::string p = saveWavFileDialog(hwnd, def);
+                wchar_t def[64]; swprintf(def, 64, L"MR303_%c%d.wav", L"ABCD"[cp / 8], (cp % 8) + 1);
+                std::string p = saveWavFileDialog(hwnd, def, L"Export Recko Mr. MR303 WAV");
                 if (!p.empty()) app->machine.exportPadToWav(cp / 8, cp % 8, p, cmd == IDM_FILE_EXPORT_TRIM);
             } else if (cmd == IDM_FILE_RECORD_MASTER) {
                 if (app->masterRecorder.isRecording()) {
                     app->masterRecorder.stop();
                 } else {
-                    std::string p = saveWavFileDialog(hwnd, L"MR303_Session.wav", L"Record SP-303 Master Output to WAV");
-                    if (!p.empty()) app->masterRecorder.start(p, mr303::kSampleRate);
+                    std::string p = saveWavFileDialog(hwnd, L"MR303_Session.wav", L"Record Recko Mr. MR303 Master Output to WAV");
+                    int recSr = static_cast<int>(std::round(app->machine.hostSampleRate()));
+                    if (!p.empty()) app->masterRecorder.start(p, recSr > 0 ? recSr : mr303::kSampleRate);
                 }
                 updateWindowTitle(*app);
             } else if (cmd == IDM_FILE_SAVE_STATE) {
@@ -1449,7 +1464,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 app->machine.loadStateFromDir(app->dataDir);
             } else if (cmd == IDM_FILE_RESET_FACTORY) {
                 if (MessageBoxW(hwnd, L"Restore Factory Bank A (Pads 1-8) and Demo Pattern A1?",
-                                L"Mr.Recko MR-303", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                                L"Recko — Mr. MR303", MB_YESNO | MB_ICONQUESTION) == IDYES) {
                     app->machine.resetFactoryData();
                 }
             } else if (cmd == IDM_FILE_EXIT) {
@@ -1481,11 +1496,15 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 std::wstring wdir = utf8ToWide(app->smartMediaDir);
                 ShellExecuteW(hwnd, L"open", wdir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             } else if (cmd == IDM_CTX_LOAD_PAD) {
-                std::string p = openAudioFileDialog(hwnd);
-                if (!p.empty()) app->machine.loadAudioToPad(snap.activeBank, app->contextPadLocal, p);
+                std::string p;
+                if (mr303::platform::openSampleBrowserDialog(hwnd, app->machine, snap.activeBank, app->contextPadLocal, p) && !p.empty()) {
+                    app->machine.loadAudioToPad(snap.activeBank, app->contextPadLocal, p);
+                }
+            } else if (cmd == IDM_CTX_EDIT_MARK_WAVE) {
+                mr303::platform::openPadMarkWaveformDialog(hwnd, app->machine, snap.activeBank, app->contextPadLocal);
             } else if (cmd == IDM_CTX_EXPORT_FULL || cmd == IDM_CTX_EXPORT_TRIM) {
-                wchar_t def[64]; swprintf(def, 64, L"SP303_%c%d.wav", L"ABCD"[snap.activeBank], app->contextPadLocal + 1);
-                std::string p = saveWavFileDialog(hwnd, def);
+                wchar_t def[64]; swprintf(def, 64, L"MR303_%c%d.wav", L"ABCD"[snap.activeBank], app->contextPadLocal + 1);
+                std::string p = saveWavFileDialog(hwnd, def, L"Export Recko Mr. MR303 WAV");
                 if (!p.empty()) app->machine.exportPadToWav(snap.activeBank, app->contextPadLocal, p, cmd == IDM_CTX_EXPORT_TRIM);
             } else if (cmd == IDM_CTX_LEARN_PAD) {
                 int pid = (app->contextPadLocal < 4) ? (mr303::ui::PAD_1 + app->contextPadLocal)
@@ -1507,15 +1526,15 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 showShortcutsDialog(hwnd);
             } else if (cmd == IDM_HELP_ABOUT) {
                 MessageBoxW(hwnd,
-                    L"Mr.Recko MR-303 (v1.4)\n"
-                    L"Hardware-Accurate BOSS SP-303 Dr. Sample Standalone Emulator for Windows 11\n\n"
-                    L"• 1:1 3D Blender Cycles Photorealistic UI (Vintage Olive-Tan Pads, Glossy Black Knobs)\n"
+                    L"Recko — Mr. MR303 (v1.5)\n"
+                    L"Hardware-Accurate Standalone Phrase Sampler for Windows 11\n\n"
+                    L"• 1:1 3D Blender Cycles Photorealistic UI (RECKO Mr. MR303)\n"
+                    L"• Sample Browser with Live Auto-Preview, Play/Stop, Loop & Interactive Waveform\n"
+                    L"• Precision MARK & Start/End Editor (Zero-Crossing Snap + Sub-Block Accuracy + Waveform)\n"
                     L"• 256-Step Song Arranger (P1–P32 Pattern Chaining, Live Play/Stop, WAV & 320 kbps MP3 Export)\n"
-                    L"• Dedicated Dark Audio / MIDI Settings Window (ASIO 2.x, WASAPI, Channel Pairs, Test Tone)\n"
-                    L"• PC System Audio Loopback Capture + Master WAV Recorder\n"
-                    L"• Universal MIDI Controller Support (Akai, Roland, Novation, NI, Arturia, Korg) + MIDI Learn\n"
-                    L"• All 26 Hardware DSP Effects, 8-Voice Polyphony & 96 PPQN Pattern Sequencer",
-                    L"About Mr.Recko MR-303", MB_OK | MB_ICONINFORMATION);
+                    L"• Sample-Accurate 96 PPQN Sequencer, Dynamic 44.1–96 kHz ASIO/WASAPI & Microsecond MIDI Sync\n"
+                    L"• PC System Audio Loopback Capture + Master WAV Recorder + All 26 Hardware DSP Effects",
+                    L"About Recko — Mr. MR303", MB_OK | MB_ICONINFORMATION);
             }
             return 0;
         }
@@ -1535,6 +1554,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     SetProcessDPIAware();
+    INITCOMMONCONTROLSEX icc{sizeof(INITCOMMONCONTROLSEX), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES};
+    InitCommonControlsEx(&icc);
     const HRESULT oleHr = OleInitialize(nullptr);
 
     int exitCode = 0;
@@ -1554,7 +1575,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
         app.midiMapper.loadFromFile(app.midiMapPath);
 
         if (!loadEmbeddedAssets(app)) {
-            MessageBoxW(nullptr, L"Failed to load SP-303 Blender visual assets.", L"Mr.Recko MR-303", MB_OK | MB_ICONERROR);
+            MessageBoxW(nullptr, L"Failed to load MR303 Blender visual assets.", L"Recko — Mr. MR303", MB_OK | MB_ICONERROR);
             if (app.bgBrush) DeleteObject(app.bgBrush);
             if (app.menuFont) DeleteObject(app.menuFont);
             g_app = nullptr;
@@ -1592,7 +1613,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
 
         HWND hwnd = CreateWindowExW(
             WS_EX_ACCEPTFILES, wc.lpszClassName,
-            L"Mr.Recko MR-303 — BOSS SP-303 Dr. Sample",
+            L"Recko — Mr. MR303",
             style, CW_USEDEFAULT, CW_USEDEFAULT,
             winRect.right - winRect.left, winRect.bottom - winRect.top,
             nullptr, nullptr, hInst, nullptr);

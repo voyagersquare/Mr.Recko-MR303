@@ -5,6 +5,7 @@
 #include "ui/sp303_layout.h"
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -100,8 +101,44 @@ public:
     void setRhythmModuleMap(bool enable) { rhythmModuleMap_ = enable; }
     bool rhythmModuleMap() const { return rhythmModuleMap_; }
 
-    // Real-Time Audio Callback (44.1 kHz Stereo Duplex)
+    // Real-Time Audio Callback (Stereo Duplex at active hostSampleRate_)
+    void setHostSampleRate(double sr);
+    double hostSampleRate() const { return hostSampleRate_; }
     void processAudioBlock(const float* inInterleaved, float* outInterleaved, int numFrames, int inChannels);
+
+    // Built-in Sample Browser / Waveform Audition Player (routes through active WASAPI / ASIO output!)
+    struct AuditionState {
+        bool playing = false;
+        bool loop = false;
+        int currentFrame = 0;
+        int totalFrames = 0;
+        int sampleRate = 44100;
+        float gain = 0.85f;
+    };
+    void startAudition(std::vector<float> left, std::vector<float> right, int sampleRate,
+                       bool loop, int startFrame = 0, int endFrame = -1);
+    void stopAudition();
+    void seekAudition(int frame);
+    void setAuditionLoop(bool loop);
+    void setAuditionGain(float gain01);
+    AuditionState getAuditionState() const;
+
+    // Precision Pad Start/End/MARK Waveform API
+    struct PadWaveformSnapshot {
+        bool hasData = false;
+        bool isStereo = false;
+        int sampleRate = 44100;
+        int startFrame = 0;
+        int endFrame = 0;
+        bool markActive = false;
+        bool loopMode = false;
+        float originalBpm = 120.0f;
+        std::vector<float> left;
+        std::vector<float> right;
+    };
+    PadWaveformSnapshot getPadWaveformSnapshot(int bank0to3, int pad0to7) const;
+    bool setPadStartEnd(int bank0to3, int pad0to7, int startFrame, int endFrame, bool snapZeroCrossing = true);
+    static int snapFrameToZeroCrossing(const SampleSlot& slot, int targetFrame, int radiusFrames = 66);
 
     // UI Snapshot for 60 FPS rendering
     struct UiSnapshot {
@@ -152,6 +189,11 @@ public:
 
 private:
     mutable std::mutex mutex_;
+
+    double hostSampleRate_ = static_cast<double>(kSampleRate);
+    std::chrono::steady_clock::time_point lastBlockSteadyTime_{};
+    bool hasBlockSteadyTime_ = false;
+    int lastBlockFrames_ = 256;
 
     bool poweredOn_ = false;
     MachineMode mode_ = MachineMode::PowerOff;
@@ -268,17 +310,40 @@ private:
     float metroClickFreq_ = 1200.f;
     float metroClickPhase_ = 0.f;
 
-    // Tap Tempo
-    double tapTimes_[4]{};
+    // Tap Tempo (high-precision steady_clock, works from 2+ taps)
+    std::chrono::steady_clock::time_point tapTimesSteady_[4]{};
     int tapCount_ = 0;
 
-    // MIDI State
+    // Pattern Recording forward-quantize double-trigger prevention
+    struct RecordedSkipEvent {
+        int tick = -1;
+        uint8_t padIndex = 0;
+    };
+    std::vector<RecordedSkipEvent> recPassSkipEvents_;
+
+    // MIDI State (microsecond steady_clock 24-tick sliding window for rock-solid BPM sync!)
     int midiChannel_ = 1; // 1..16
     MidiSyncMode midiSyncMode_ = MidiSyncMode::Auto;
     bool rhythmModuleMap_ = false;
     bool midiClockActive_ = false;
-    double lastMidiClockTime_ = -10.0;
-    double midiClockPeriodSmooth_ = 0.0;
+    std::chrono::steady_clock::time_point lastMidiClockSteady_{};
+    bool hasMidiClockSteady_ = false;
+    std::array<std::chrono::steady_clock::time_point, 25> midiClockRing_{};
+    int midiClockRingCount_ = 0;
+    int midiClockRingHead_ = 0;
+
+    // Built-in Audition Player (Sample Browser & Waveform Trim Editor)
+    struct AuditionPlayer {
+        std::vector<float> left;
+        std::vector<float> right;
+        int sampleRate = 44100;
+        int startFrame = 0;
+        int endFrame = 0;
+        double playPos = 0.0;
+        bool playing = false;
+        bool loop = false;
+        float gain = 0.85f;
+    } audition_;
 
     // Display Transient Message
     std::string tempDisplayText_;
@@ -308,7 +373,9 @@ private:
     void handleEffectButtonDown(EffectType fxType, int ctrlId);
     void handleEffectButtonUp(EffectType fxType, int ctrlId);
     void handleTapTempo();
-    void advanceSequencer(int numFrames);
+    void advanceSequencerOneSample();
+    void advanceTimersAndMetronome(double dtSec);
+    int computePreciseMarkFrame(int padIdx, const SampleSlot& s) const;
     int findNextSongStep(int startFrom) const;
     bool renderSongOffline(std::vector<float>& outStereoInterleaved, std::string& errOut);
     bool checkWriteProtected(bool isCardOp);

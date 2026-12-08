@@ -43,6 +43,17 @@ double VoiceEngine::currentPadPlayheadSec(int padIndex, const SampleSlot& slot) 
     return 0.0;
 }
 
+bool VoiceEngine::currentPadPlayheadInfo(int padIndex, double& outFrame, bool& outReverse) const {
+    for (const auto& v : voices_) {
+        if (v.active && !v.releasing && v.padIndex == padIndex) {
+            outFrame = v.playPos;
+            outReverse = v.reverse;
+            return true;
+        }
+    }
+    return false;
+}
+
 void VoiceEngine::enforcePolyphony(int neededVoices, int maxPoly) {
     while (activeVoiceCount() + neededVoices > maxPoly) {
         // Last-note priority: steal oldest active non-releasing voice (manual p. 13)
@@ -113,6 +124,52 @@ void VoiceEngine::triggerPad(int padIndex, const SampleSlot& slot, float velocit
     v.playPos = v.reverse ? static_cast<double>(pEnd - 1) : static_cast<double>(pStart);
     v.gateHeld = true;
     v.holdLatched = (slot.gateMode && holdPressed);
+    v.velocityGain = std::clamp(velocityGain, 0.0f, 1.0f);
+    v.releasing = false;
+    v.releaseGain = 1.0f;
+    v.grainPosA = v.playPos;
+    v.grainPosB = v.playPos;
+    v.grainPhase = 0.0;
+}
+
+void VoiceEngine::triggerPadAtFrame(int padIndex, const SampleSlot& slot, int startFrameOverride,
+                                    float velocityGain) {
+    if (!slot.hasData || slot.totalFrames() <= 0) return;
+    // Always cleanly retrigger from the requested frame (never toggles off loop pads)
+    for (auto& v : voices_) {
+        if (v.active && !v.releasing && v.padIndex == padIndex) {
+            v.releasing = true;
+        }
+    }
+    int cost = slot.isStereo ? 2 : 1;
+    enforcePolyphony(cost, kMaxVoicesNormal);
+    int slotIdx = -1;
+    for (int i = 0; i < kMaxVoiceSlots; ++i) {
+        if (!voices_[i].active) { slotIdx = i; break; }
+    }
+    if (slotIdx < 0) {
+        uint64_t minOrd = UINT64_MAX;
+        for (int i = 0; i < kMaxVoiceSlots; ++i) {
+            if (voices_[i].ageOrder < minOrd) { minOrd = voices_[i].ageOrder; slotIdx = i; }
+        }
+    }
+    if (slotIdx < 0) return;
+
+    int pStart = std::clamp(slot.playStart(), 0, slot.totalFrames() - 1);
+    int pEnd   = std::clamp(slot.playEnd(), pStart + 1, slot.totalFrames());
+    int clampedStart = std::clamp(startFrameOverride, pStart, std::max(pStart, pEnd - 1));
+
+    ActiveVoice& v = voices_[slotIdx];
+    v = ActiveVoice{};
+    v.active = true;
+    v.padIndex = padIndex;
+    v.isStereo = slot.isStereo;
+    v.voiceCost = cost;
+    v.ageOrder = triggerSeq_++;
+    v.reverse = slot.reverseMode;
+    v.playPos = static_cast<double>(clampedStart);
+    v.gateHeld = false;
+    v.holdLatched = false;
     v.velocityGain = std::clamp(velocityGain, 0.0f, 1.0f);
     v.releasing = false;
     v.releaseGain = 1.0f;
@@ -194,8 +251,13 @@ void VoiceEngine::readSampleAt(const SampleSlot& slot, double pos, float& outL, 
 
 void VoiceEngine::renderFrame(const std::array<SampleSlot, kTotalPads>& samples,
                               bool effectEnabled, bool fxAllPads, float patternBpm,
-                              float& dryL, float& dryR, float& fxL, float& fxR) {
+                              float& dryL, float& dryR, float& fxL, float& fxR,
+                              double hostSampleRate) {
     dryL = dryR = fxL = fxR = 0.f;
+    const double safeHostSr = (hostSampleRate >= 8000.0 && hostSampleRate <= 192000.0)
+                                  ? hostSampleRate
+                                  : static_cast<double>(kSampleRate);
+    const float releaseStep = static_cast<float>(1.0 / (0.0020 * safeHostSr)); // 2ms anti-click
 
     for (auto& v : voices_) {
         if (!v.active) continue;
@@ -205,7 +267,7 @@ void VoiceEngine::renderFrame(const std::array<SampleSlot, kTotalPads>& samples,
 
         int pStart = std::clamp(slot.playStart(), 0, slot.totalFrames() - 1);
         int pEnd   = std::clamp(slot.playEnd(), pStart + 1, slot.totalFrames());
-        double nativeStep = static_cast<double>(slot.sampleRate) / static_cast<double>(kSampleRate);
+        double nativeStep = static_cast<double>(slot.sampleRate) / safeHostSr;
 
         // Compute Time Modify stretch factor (manual p. 42: 0.5x..1.3x, 40..200 BPM, disabled in Reverse)
         double timeRatio = 1.0;
@@ -276,7 +338,7 @@ void VoiceEngine::renderFrame(const std::array<SampleSlot, kTotalPads>& samples,
         float padGain = (static_cast<float>(slot.level) / 127.0f) * v.velocityGain;
         if (v.releasing) {
             padGain *= v.releaseGain;
-            v.releaseGain -= kReleaseStep;
+            v.releaseGain -= releaseStep;
             if (v.releaseGain <= 0.f) {
                 v.active = false;
                 continue;

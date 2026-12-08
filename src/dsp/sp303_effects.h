@@ -61,6 +61,8 @@ public:
     SP303EffectsProcessor();
 
     void reset();
+    void setSampleRate(float sr);
+    float sampleRate() const { return fs_; }
     void setEffect(EffectType type);
     EffectType currentEffect() const { return effect_; }
 
@@ -76,6 +78,7 @@ public:
     static std::string paramValue3(EffectType type, int knobIndex, float val, float syncBpm);
 
 private:
+    float fs_ = static_cast<float>(kSampleRate);
     EffectType effect_ = EffectType::None;
     float targetC1_ = 0.5f, targetC2_ = 0.5f, targetC3_ = 0.5f;
     float c1_ = 0.5f, c2_ = 0.5f, c3_ = 0.5f;

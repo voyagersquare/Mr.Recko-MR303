@@ -25,12 +25,14 @@ if(WIN32)
         src/platform/asio_host.cpp
         src/platform/settings_dialog.cpp
         src/platform/song_arranger_window.cpp
+        src/platform/sample_browser_dialog.cpp
         src/platform/mr303.rc
     )
     target_link_libraries(MrRecko-MR303 PRIVATE
         mr303_core
         winmm
         comdlg32
+        comctl32
         shell32
         dwmapi
         gdi32

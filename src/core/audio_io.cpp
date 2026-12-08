@@ -4,14 +4,41 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace mr303 {
 
 namespace {
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kTwoPi = 6.28318530717958647692f;
+
+#ifdef _WIN32
+std::wstring utf8PathToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int sz = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    std::wstring out(sz > 0 ? sz - 1 : 0, L'\0');
+    if (sz > 1) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, out.data(), sz);
+    return out;
+}
+std::filesystem::path toFsPath(const std::string& utf8Path) {
+    return std::filesystem::path(utf8PathToWide(utf8Path));
+}
+#else
+std::filesystem::path toFsPath(const std::string& utf8Path) {
+    return std::filesystem::path(utf8Path);
+}
+#endif
 
 uint32_t readBE32(const uint8_t* p) {
     return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
@@ -29,8 +56,8 @@ double readBE80Float(const uint8_t* p) {
 }
 
 bool decodeAiffFile(const std::string& path, std::vector<float>& outL, std::vector<float>& outR,
-                    int& outChannels, int& outSr) {
-    std::ifstream f(path, std::ios::binary);
+                    int& outChannels, int& outSr, double maxSeconds = 0.0) {
+    std::ifstream f(toFsPath(path), std::ios::binary);
     if (!f) return false;
     std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     if (data.size() < 12) return false;
@@ -68,6 +95,10 @@ bool decodeAiffFile(const std::string& path, std::vector<float>& outL, std::vect
     if (bytesPerSamp < 1 || bytesPerSamp > 3) return false;
 
     size_t availFrames = std::min<size_t>(numFrames, ssndBytes / (bytesPerSamp * channels));
+    if (maxSeconds > 0.0 && sr > 1000.0) {
+        size_t cap = static_cast<size_t>(std::ceil(maxSeconds * sr));
+        if (availFrames > cap) availFrames = cap;
+    }
     outL.resize(availFrames);
     if (channels == 2) outR.resize(availFrames); else outR.clear();
 
@@ -117,6 +148,56 @@ std::vector<float> resampleBuffer(const std::vector<float>& in, int inSr, int ou
     return out;
 }
 
+bool decodeAnyAudio(const std::string& path, std::vector<float>& rawL, std::vector<float>& rawR,
+                    int& outChannels, int& outSr, double maxSeconds) {
+    rawL.clear();
+    rawR.clear();
+    outChannels = 0;
+    outSr = 44100;
+
+    if (decodeAiffFile(path, rawL, rawR, outChannels, outSr, maxSeconds)) {
+        return !rawL.empty();
+    }
+
+    ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, 0, 0);
+    ma_decoder dec{};
+#ifdef _WIN32
+    std::wstring wpath = utf8PathToWide(path);
+    if (ma_decoder_init_file_w(wpath.c_str(), &cfg, &dec) != MA_SUCCESS) {
+        return false;
+    }
+#else
+    if (ma_decoder_init_file(path.c_str(), &cfg, &dec) != MA_SUCCESS) {
+        return false;
+    }
+#endif
+    int channels = static_cast<int>(dec.outputChannels);
+    int srcSr = static_cast<int>(dec.outputSampleRate);
+    size_t maxFrames = (maxSeconds > 0.0 && srcSr > 0)
+                           ? static_cast<size_t>(std::ceil(maxSeconds * static_cast<double>(srcSr)))
+                           : SIZE_MAX;
+
+    std::vector<float> chunk(4096 * std::max(1, channels));
+    ma_uint64 framesRead = 0;
+    while (rawL.size() < maxFrames &&
+           ma_decoder_read_pcm_frames(&dec, chunk.data(), 4096, &framesRead) == MA_SUCCESS &&
+           framesRead > 0) {
+        size_t take = static_cast<size_t>(framesRead);
+        if (rawL.size() + take > maxFrames) take = maxFrames - rawL.size();
+        size_t oldSz = rawL.size();
+        rawL.resize(oldSz + take);
+        if (channels >= 2) rawR.resize(oldSz + take);
+        for (size_t i = 0; i < take; ++i) {
+            rawL[oldSz + i] = chunk[i * channels];
+            if (channels >= 2) rawR[oldSz + i] = chunk[i * channels + 1];
+        }
+    }
+    ma_decoder_uninit(&dec);
+    outChannels = channels;
+    outSr = srcSr;
+    return !rawL.empty();
+}
+
 } // namespace
 
 float estimateBpmFromDuration(double seconds) {
@@ -128,38 +209,23 @@ float estimateBpmFromDuration(double seconds) {
     return std::clamp(static_cast<float>(std::round(bpm)), 40.0f, 200.0f);
 }
 
+bool decodeAudioFileForPreview(const std::string& path,
+                               std::vector<float>& outL,
+                               std::vector<float>& outR,
+                               int& outSampleRate,
+                               int& outChannels,
+                               double maxSeconds) {
+    return decodeAnyAudio(path, outL, outR, outChannels, outSampleRate, maxSeconds);
+}
+
 bool loadAudioFileToSlot(const std::string& path, SampleSlot& outSlot,
                          SamplingGrade grade, bool forceMono) {
     std::vector<float> rawL, rawR;
     int channels = 0, srcSr = 44100;
 
-    // Try AIFF first by extension or magic bytes
-    bool ok = decodeAiffFile(path, rawL, rawR, channels, srcSr);
-    if (!ok) {
-        // Use miniaudio decoder (supports WAV, FLAC, MP3 cleanly!)
-        ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, 0, 0);
-        ma_decoder dec;
-        if (ma_decoder_init_file(path.c_str(), &cfg, &dec) != MA_SUCCESS) {
-            return false;
-        }
-        channels = dec.outputChannels;
-        srcSr = static_cast<int>(dec.outputSampleRate);
-
-        std::vector<float> chunk(4096 * channels);
-        ma_uint64 framesRead = 0;
-        while (ma_decoder_read_pcm_frames(&dec, chunk.data(), 4096, &framesRead) == MA_SUCCESS && framesRead > 0) {
-            size_t oldSz = rawL.size();
-            rawL.resize(oldSz + framesRead);
-            if (channels >= 2) rawR.resize(oldSz + framesRead);
-            for (ma_uint64 i = 0; i < framesRead; ++i) {
-                rawL[oldSz + i] = chunk[i * channels];
-                if (channels >= 2) rawR[oldSz + i] = chunk[i * channels + 1];
-            }
-        }
-        ma_decoder_uninit(&dec);
-        ok = !rawL.empty();
+    if (!decodeAnyAudio(path, rawL, rawR, channels, srcSr, 0.0)) {
+        return false;
     }
-    if (!ok || rawL.empty()) return false;
 
     int dstSr = gradeSampleRate(grade);
     bool stereo = (!forceMono && channels >= 2 && rawR.size() == rawL.size());
@@ -206,7 +272,7 @@ bool exportSlotToWav(const std::string& path, const SampleSlot& slot, bool trimm
     uint32_t dataBytes = frames * ch * 2;
     uint32_t riffSize = 36 + dataBytes;
 
-    std::ofstream f(path, std::ios::binary);
+    std::ofstream f(toFsPath(path), std::ios::binary);
     if (!f) return false;
     auto w16 = [&](uint16_t v) { f.write(reinterpret_cast<const char*>(&v), 2); };
     auto w32 = [&](uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };

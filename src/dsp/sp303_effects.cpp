@@ -219,38 +219,50 @@ float PitchShifterGrain::process(float x, float ratio, float windowSamples) {
 
 // ----------------- SP303EffectsProcessor -----------------
 SP303EffectsProcessor::SP303EffectsProcessor() {
-    // Allocate delay buffers
-    delayL_.init(static_cast<int>(kFs * 1.6f)); // > 1450 ms
-    delayR_.init(static_cast<int>(kFs * 1.6f));
-    vinylDlL_.init(2048);
-    vinylDlR_.init(2048);
-    modDlL_.init(2048);
-    modDlR_.init(2048);
-    slicerFlangeL_.init(1024);
-    slicerFlangeR_.init(1024);
+    setSampleRate(static_cast<float>(kSampleRate));
+}
 
-    pitchL_.init(4096); pitchR_.init(4096);
-    chromL1_.init(4096); chromR1_.init(4096);
-    chromL2_.init(4096); chromR2_.init(4096);
-    vtPitchL_.init(4096); vtPitchR_.init(4096);
+void SP303EffectsProcessor::setSampleRate(float sr) {
+    sr = clampf(sr, 8000.f, 192000.f);
+    fs_ = sr;
+    const float srScale = fs_ / 44100.f;
 
-    // Classic Freeverb stereo comb/allpass lengths at 44.1 kHz
+    // Allocate delay buffers sized for current host sample rate
+    delayL_.init(std::max(1024, static_cast<int>(std::ceil(fs_ * 1.65f)))); // > 1450 ms
+    delayR_.init(std::max(1024, static_cast<int>(std::ceil(fs_ * 1.65f))));
+    const int modSz = std::max(2048, static_cast<int>(std::ceil(2048.f * srScale)));
+    vinylDlL_.init(modSz);
+    vinylDlR_.init(modSz);
+    modDlL_.init(modSz);
+    modDlR_.init(modSz);
+    slicerFlangeL_.init(std::max(1024, static_cast<int>(std::ceil(1024.f * srScale))));
+    slicerFlangeR_.init(std::max(1024, static_cast<int>(std::ceil(1024.f * srScale))));
+
+    const int pitchSz = std::max(4096, static_cast<int>(std::ceil(4096.f * srScale)));
+    pitchL_.init(pitchSz); pitchR_.init(pitchSz);
+    chromL1_.init(pitchSz); chromR1_.init(pitchSz);
+    chromL2_.init(pitchSz); chromR2_.init(pitchSz);
+    vtPitchL_.init(pitchSz); vtPitchR_.init(pitchSz);
+
+    // Classic Freeverb stereo comb/allpass lengths scaled to host sample rate
     static constexpr int combLens[kNumCombs] = {1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617};
     static constexpr int apLens[kNumAllpass] = {556, 441, 341, 225};
-    constexpr int stereoSpread = 23;
+    const int stereoSpread = std::max(8, static_cast<int>(std::round(23.f * srScale)));
     for (int i = 0; i < kNumCombs; ++i) {
-        combBufL_[i].assign(combLens[i], 0.f);
-        combBufR_[i].assign(combLens[i] + stereoSpread, 0.f);
+        int len = std::max(64, static_cast<int>(std::round(combLens[i] * srScale)));
+        combBufL_[i].assign(len, 0.f);
+        combBufR_[i].assign(len + stereoSpread, 0.f);
     }
     for (int i = 0; i < kNumAllpass; ++i) {
-        apBufL_[i].assign(apLens[i], 0.f);
-        apBufR_[i].assign(apLens[i] + stereoSpread, 0.f);
+        int len = std::max(32, static_cast<int>(std::round(apLens[i] * srScale)));
+        apBufL_[i].assign(len, 0.f);
+        apBufR_[i].assign(len + stereoSpread, 0.f);
     }
 
     // Initialize fixed crossover filters for Isolator (Linkwitz-Riley 4th-order at 300 Hz & 3200 Hz)
-    auto setupLR = [](Biquad& a, Biquad& b, float fc, bool hp) {
-        if (hp) { a.setHighpass(kFs, fc, 0.7071f); b.setHighpass(kFs, fc, 0.7071f); }
-        else    { a.setLowpass(kFs, fc, 0.7071f);  b.setLowpass(kFs, fc, 0.7071f); }
+    auto setupLR = [this](Biquad& a, Biquad& b, float fc, bool hp) {
+        if (hp) { a.setHighpass(fs_, fc, 0.7071f); b.setHighpass(fs_, fc, 0.7071f); }
+        else    { a.setLowpass(fs_, fc, 0.7071f);  b.setLowpass(fs_, fc, 0.7071f); }
     };
     setupLR(isoLow1L_,   isoLow2L_,   300.f,  false);
     setupLR(isoLow1R_,   isoLow2R_,   300.f,  false);
@@ -262,26 +274,27 @@ SP303EffectsProcessor::SP303EffectsProcessor() {
     setupLR(isoHigh1R_,  isoHigh2R_,  3200.f, true);
 
     // Vinyl warm filters
-    vinylWarmLpL_.setLowpass(kFs, 12800.f, 0.68f);
-    vinylWarmLpR_.setLowpass(kFs, 12800.f, 0.68f);
-    vinylSubHpL_.setHighpass(kFs, 38.f, 0.707f);
-    vinylSubHpR_.setHighpass(kFs, 38.f, 0.707f);
-    vinylNoiseBp_.setBandpass(kFs, 3200.f, 0.65f);
+    vinylWarmLpL_.setLowpass(fs_, 12800.f, 0.68f);
+    vinylWarmLpR_.setLowpass(fs_, 12800.f, 0.68f);
+    vinylSubHpL_.setHighpass(fs_, 38.f, 0.707f);
+    vinylSubHpR_.setHighpass(fs_, 38.f, 0.707f);
+    vinylNoiseBp_.setBandpass(fs_, 3200.f, 0.65f);
 
     // Tape echo warmth
-    tapeLpL_.setLowpass(kFs, 3600.f, 0.707f);
-    tapeLpR_.setLowpass(kFs, 3600.f, 0.707f);
-    tapeHpL_.setHighpass(kFs, 140.f, 0.707f);
-    tapeHpR_.setHighpass(kFs, 140.f, 0.707f);
+    tapeLpL_.setLowpass(fs_, 3600.f, 0.707f);
+    tapeLpR_.setLowpass(fs_, 3600.f, 0.707f);
+    tapeHpL_.setHighpass(fs_, 140.f, 0.707f);
+    tapeHpR_.setHighpass(fs_, 140.f, 0.707f);
 
     // Octave lowpass smoothers
-    octSubLp1_.setLowpass(kFs, 240.f, 0.8f);
-    octSubLp2_.setLowpass(kFs, 140.f, 0.8f);
+    octSubLp1_.setLowpass(fs_, 240.f, 0.8f);
+    octSubLp2_.setLowpass(fs_, 140.f, 0.8f);
 
     // Dist pre-HP
-    distPreHpL_.setHighpass(kFs, 90.f, 0.707f);
-    distPreHpR_.setHighpass(kFs, 90.f, 0.707f);
+    distPreHpL_.setHighpass(fs_, 90.f, 0.707f);
+    distPreHpR_.setHighpass(fs_, 90.f, 0.707f);
 
+    tapeDelaySmooth_ = fs_ * 0.20f;
     reset();
 }
 
@@ -382,7 +395,7 @@ void SP303EffectsProcessor::process(float& l, float& r) {
 // 1. FILTER + DRIVE (4-pole ZDF resonant LPF + warm asymmetric drive)
 void SP303EffectsProcessor::procFilterDrive(float& l, float& r) {
     float fc = 65.f * std::pow(260.f, c1_); // 65 Hz .. 16.9 kHz
-    float g = std::tan(kPi * clampf(fc, 40.f, 17500.f) / kFs);
+    float g = std::tan(kPi * clampf(fc, 40.f, 17500.f) / fs_);
     float G = g / (1.f + g);
     float res = c2_ * 3.75f; // up to self-oscillation edge
     float driveGain = 1.0f + c3_ * c3_ * 14.0f;
@@ -428,7 +441,7 @@ void SP303EffectsProcessor::procDelay(float& l, float& r) {
     int idx = delayDivIndex(c1_, syncBpm_);
     float secPerBeat = 60.0f / syncBpm_;
     float delaySec = clampf(kDelayDivs[idx].beats * secPerBeat, 0.01f, 1.450f);
-    float delaySamples = delaySec * kFs;
+    float delaySamples = delaySec * fs_;
 
     float dl = delayL_.readLinear(delaySamples);
     float dr = delayR_.readLinear(delaySamples);
@@ -451,8 +464,8 @@ void SP303EffectsProcessor::procVinylSim(float& l, float& r) {
     float compAmt = c1_;
     if (compAmt > 0.005f) {
         float peak = std::max(std::fabs(l), std::fabs(r));
-        float att = std::exp(-1.0f / (0.006f * kFs));
-        float rel = std::exp(-1.0f / (0.420f * kFs));
+        float att = std::exp(-1.0f / (0.006f * fs_));
+        float rel = std::exp(-1.0f / (0.420f * fs_));
         if (peak > vinylEnv_) vinylEnv_ = att * vinylEnv_ + (1.f - att) * peak;
         else                  vinylEnv_ = rel * vinylEnv_ + (1.f - rel) * peak;
 
@@ -484,9 +497,9 @@ void SP303EffectsProcessor::procVinylSim(float& l, float& r) {
     vinylDlL_.push(l);
     vinylDlR_.push(r);
     if (c3_ > 0.005f) {
-        vinylWowPhase_   += kTwoPi * 0.555f / kFs;
-        vinylFlutPhase1_ += kTwoPi * 6.80f  / kFs;
-        vinylFlutPhase2_ += kTwoPi * 11.25f / kFs;
+        vinylWowPhase_   += kTwoPi * 0.555f / fs_;
+        vinylFlutPhase1_ += kTwoPi * 6.80f  / fs_;
+        vinylFlutPhase2_ += kTwoPi * 11.25f / fs_;
         if (vinylWowPhase_   >= kTwoPi) vinylWowPhase_   -= kTwoPi;
         if (vinylFlutPhase1_ >= kTwoPi) vinylFlutPhase1_ -= kTwoPi;
         if (vinylFlutPhase2_ >= kTwoPi) vinylFlutPhase2_ -= kTwoPi;
@@ -596,10 +609,10 @@ void SP303EffectsProcessor::procReverb(float& l, float& r) {
 // MFX 2: TAPE ECHO (RE-201 inspired slewed tape speed + saturation + wow)
 void SP303EffectsProcessor::procTapeEcho(float& l, float& r) {
     // Faster tape speed (higher CTRL 1) = shorter delay time!
-    float targetDly = (0.065f + (1.0f - c1_) * 0.72f) * kFs;
+    float targetDly = (0.065f + (1.0f - c1_) * 0.72f) * fs_;
     tapeDelaySmooth_ += (targetDly - tapeDelaySmooth_) * 0.0008f; // Authentic tape pitch-slew!
 
-    tapeWowPhase_ += kTwoPi * 0.75f / kFs;
+    tapeWowPhase_ += kTwoPi * 0.75f / fs_;
     if (tapeWowPhase_ >= kTwoPi) tapeWowPhase_ -= kTwoPi;
     float wow = std::sin(tapeWowPhase_) * 26.f;
 
@@ -619,7 +632,7 @@ void SP303EffectsProcessor::procTapeEcho(float& l, float& r) {
 // MFX 3: CHORUS
 void SP303EffectsProcessor::procChorus(float& l, float& r) {
     float rateHz = 0.15f + c2_ * c2_ * 6.5f;
-    lfoPhase_ += kTwoPi * rateHz / kFs;
+    lfoPhase_ += kTwoPi * rateHz / fs_;
     if (lfoPhase_ >= kTwoPi) lfoPhase_ -= kTwoPi;
 
     float depth = 10.f + c1_ * 180.f; // up to ~4.3 ms
@@ -642,7 +655,7 @@ void SP303EffectsProcessor::procFlanger(float& l, float& r) {
         dL = dR = 14.f + c1_ * 380.f;
     } else {
         float rateHz = 0.08f + c2_ * c2_ * 5.0f;
-        lfoPhase_ += kTwoPi * rateHz / kFs;
+        lfoPhase_ += kTwoPi * rateHz / fs_;
         if (lfoPhase_ >= kTwoPi) lfoPhase_ -= kTwoPi;
         float sL = 0.5f + 0.5f * std::sin(lfoPhase_);
         float sR = 0.5f + 0.5f * std::sin(lfoPhase_ + 0.9f);
@@ -666,15 +679,15 @@ void SP303EffectsProcessor::procPhaser(float& l, float& r) {
         sweepL = sweepR = c1_;
     } else {
         float rateHz = 0.1f + c2_ * c2_ * 5.5f;
-        lfoPhase_ += kTwoPi * rateHz / kFs;
+        lfoPhase_ += kTwoPi * rateHz / fs_;
         if (lfoPhase_ >= kTwoPi) lfoPhase_ -= kTwoPi;
         sweepL = 0.5f + 0.5f * c1_ * std::sin(lfoPhase_);
         sweepR = 0.5f + 0.5f * c1_ * std::sin(lfoPhase_ + 1.1f);
     }
     float fcL = 180.f * std::pow(22.f, sweepL);
     float fcR = 180.f * std::pow(22.f, sweepR);
-    float aL = (1.f - std::tan(kPi * fcL / kFs)) / (1.f + std::tan(kPi * fcL / kFs));
-    float aR = (1.f - std::tan(kPi * fcR / kFs)) / (1.f + std::tan(kPi * fcR / kFs));
+    float aL = (1.f - std::tan(kPi * fcL / fs_)) / (1.f + std::tan(kPi * fcL / fs_));
+    float aR = (1.f - std::tan(kPi * fcR / fs_)) / (1.f + std::tan(kPi * fcR / fs_));
     float res = c3_ * 0.82f;
 
     float yl = l + phaserFbL_ * res;
@@ -697,7 +710,7 @@ void SP303EffectsProcessor::procPhaser(float& l, float& r) {
 // MFX 6: TREMOLO / PAN (CTRL 3 left = tremolo, right = pan, exact manual p. 25!)
 void SP303EffectsProcessor::procTremoloPan(float& l, float& r) {
     float rateHz = 0.4f + c2_ * c2_ * 14.0f;
-    lfoPhase_ += kTwoPi * rateHz / kFs;
+    lfoPhase_ += kTwoPi * rateHz / fs_;
     if (lfoPhase_ >= kTwoPi) lfoPhase_ -= kTwoPi;
 
     bool isPan = (c3_ >= 0.5f);
@@ -720,8 +733,8 @@ void SP303EffectsProcessor::procTremoloPan(float& l, float& r) {
 // MFX 7/8/9: DISTORTION (0), OVERDRIVE (1), FUZZ (2)
 void SP303EffectsProcessor::procDirt(float& l, float& r, int mode) {
     float toneFc = 650.f * std::pow(18.f, c2_);
-    distToneL_.setLowpass(kFs, toneFc, 0.72f);
-    distToneR_.setLowpass(kFs, toneFc, 0.72f);
+    distToneL_.setLowpass(fs_, toneFc, 0.72f);
+    distToneR_.setLowpass(fs_, toneFc, 0.72f);
 
     float lvl = 0.15f + c3_ * 1.25f;
     auto shapeSample = [&](float x) {
@@ -747,16 +760,16 @@ void SP303EffectsProcessor::procDirt(float& l, float& r, int mode) {
 // MFX 10: WAH (SENS, FREQUENCY, RESONANCE)
 void SP303EffectsProcessor::procWah(float& l, float& r) {
     float peak = std::max(std::fabs(l), std::fabs(r));
-    float att = std::exp(-1.0f / (0.004f * kFs));
-    float rel = std::exp(-1.0f / (0.120f * kFs));
+    float att = std::exp(-1.0f / (0.004f * fs_));
+    float rel = std::exp(-1.0f / (0.120f * fs_));
     if (peak > wahEnv_) wahEnv_ = att * wahEnv_ + (1.f - att) * peak;
     else                wahEnv_ = rel * wahEnv_ + (1.f - rel) * peak;
 
     float baseFc = 220.f * std::pow(12.f, c2_);
     float envFc = baseFc * std::pow(1.0f + clampf(wahEnv_ * c1_ * 12.f, 0.f, 8.f), 1.15f);
     float q = 1.2f + c3_ * 8.5f;
-    wahBpL_.setBandpass(kFs, clampf(envFc, 120.f, 6500.f), q);
-    wahBpR_.setBandpass(kFs, clampf(envFc, 120.f, 6500.f), q);
+    wahBpL_.setBandpass(fs_, clampf(envFc, 120.f, 6500.f), q);
+    wahBpR_.setBandpass(fs_, clampf(envFc, 120.f, 6500.f), q);
 
     float wl = wahBpL_.process(l) * (1.8f + c3_ * 1.5f);
     float wr = wahBpR_.process(r) * (1.8f + c3_ * 1.5f);
@@ -794,8 +807,8 @@ void SP303EffectsProcessor::procComp(float& l, float& r) {
     float peak = std::max(std::fabs(l), std::fabs(r));
     float attSec = 0.001f + (1.0f - c2_) * 0.045f;
     float relSec = 0.080f + c1_ * 0.350f;
-    float att = std::exp(-1.0f / (attSec * kFs));
-    float rel = std::exp(-1.0f / (relSec * kFs));
+    float att = std::exp(-1.0f / (attSec * fs_));
+    float rel = std::exp(-1.0f / (relSec * fs_));
     if (peak > compEnv_) compEnv_ = att * compEnv_ + (1.f - att) * peak;
     else                 compEnv_ = rel * compEnv_ + (1.f - rel) * peak;
 
@@ -818,12 +831,12 @@ void SP303EffectsProcessor::procEqualizer(float& l, float& r) {
     float midDb = (c2_ - 0.5f) * 30.0f;
     float hiDb  = (c3_ - 0.5f) * 30.0f;
 
-    eqLowL_.setLowShelf(kFs, 180.f, loDb);
-    eqLowR_.setLowShelf(kFs, 180.f, loDb);
-    eqMidL_.setPeaking(kFs, 1100.f, 0.9f, midDb);
-    eqMidR_.setPeaking(kFs, 1100.f, 0.9f, midDb);
-    eqHighL_.setHighShelf(kFs, 4800.f, hiDb);
-    eqHighR_.setHighShelf(kFs, 4800.f, hiDb);
+    eqLowL_.setLowShelf(fs_, 180.f, loDb);
+    eqLowR_.setLowShelf(fs_, 180.f, loDb);
+    eqMidL_.setPeaking(fs_, 1100.f, 0.9f, midDb);
+    eqMidR_.setPeaking(fs_, 1100.f, 0.9f, midDb);
+    eqHighL_.setHighShelf(fs_, 4800.f, hiDb);
+    eqHighR_.setHighShelf(fs_, 4800.f, hiDb);
 
     l = eqHighL_.process(eqMidL_.process(eqLowL_.process(l)));
     r = eqHighR_.process(eqMidR_.process(eqLowR_.process(r)));
@@ -847,8 +860,8 @@ void SP303EffectsProcessor::procLoFi(float& l, float& r) {
 
     // CTRL 3: Lo-Fi bandpass/lowpass tone character
     float fc = 14000.f * std::pow(0.06f, c3_);
-    lofiFilterL_.setLowpass(kFs, clampf(fc, 500.f, 16000.f), 0.7f + c3_ * 2.2f);
-    lofiFilterR_.setLowpass(kFs, clampf(fc, 500.f, 16000.f), 0.7f + c3_ * 2.2f);
+    lofiFilterL_.setLowpass(fs_, clampf(fc, 500.f, 16000.f), 0.7f + c3_ * 2.2f);
+    lofiFilterR_.setLowpass(fs_, clampf(fc, 500.f, 16000.f), 0.7f + c3_ * 2.2f);
     l = lofiFilterL_.process(ql);
     r = lofiFilterR_.process(qr);
 }
@@ -858,8 +871,8 @@ void SP303EffectsProcessor::procNoiseGen(float& l, float& r) {
     float wL = nextWhite();
     float wR = nextWhite();
     float fc = 300.f * std::pow(45.f, c1_);
-    noiseColorL_.setBandpass(kFs, clampf(fc, 200.f, 14000.f), 0.7f);
-    noiseColorR_.setBandpass(kFs, clampf(fc, 200.f, 14000.f), 0.7f);
+    noiseColorL_.setBandpass(fs_, clampf(fc, 200.f, 14000.f), 0.7f);
+    noiseColorR_.setBandpass(fs_, clampf(fc, 200.f, 14000.f), 0.7f);
 
     float hissL = noiseColorL_.process(wL);
     float hissR = noiseColorR_.process(wR);
@@ -881,14 +894,14 @@ void SP303EffectsProcessor::procNoiseGen(float& l, float& r) {
 // MFX 16: RADIO TUNING (TUNING, NOISE LEVEL, FREQUENCY RANGE)
 void SP303EffectsProcessor::procRadioTuning(float& l, float& r) {
     float bwFc = 550.f + c3_ * 2800.f;
-    radioBpL_.setBandpass(kFs, bwFc, 1.35f);
-    radioBpR_.setBandpass(kFs, bwFc, 1.35f);
+    radioBpL_.setBandpass(fs_, bwFc, 1.35f);
+    radioBpR_.setBandpass(fs_, bwFc, 1.35f);
 
     // Off-tuning detune whistle + radio static burst
     float detune = std::fabs(c1_ - 0.5f) * 2.f; // 0 = tuned center, 1 = way off-station
-    radioCarrierPhase_ += kTwoPi * (450.f + c1_ * 4200.f) / kFs;
+    radioCarrierPhase_ += kTwoPi * (450.f + c1_ * 4200.f) / fs_;
     if (radioCarrierPhase_ >= kTwoPi) radioCarrierPhase_ -= kTwoPi;
-    radioDriftPhase_ += kTwoPi * 3.2f / kFs;
+    radioDriftPhase_ += kTwoPi * 3.2f / fs_;
     if (radioDriftPhase_ >= kTwoPi) radioDriftPhase_ -= kTwoPi;
 
     float whistle = std::sin(radioCarrierPhase_) * detune * (0.14f + 0.12f * std::sin(radioDriftPhase_));
@@ -909,7 +922,7 @@ void SP303EffectsProcessor::procSlicer(float& l, float& r) {
     static constexpr float kMeasureDiv[4] = {1.0f, 0.5f, 0.25f, 0.125f};
     float measureSec = (240.0f / syncBpm_) * kMeasureDiv[rateStep];
 
-    slicerPhase_ += 1.0f / (measureSec * kFs);
+    slicerPhase_ += 1.0f / (measureSec * fs_);
     if (slicerPhase_ >= 1.0f) slicerPhase_ -= 1.0f;
 
     const auto& ptn = kSlicerPatterns[ptnIdx];
@@ -924,7 +937,7 @@ void SP303EffectsProcessor::procSlicer(float& l, float& r) {
 
     // Built-in stereo flanger via CTRL 3 (FEEDBACK)
     if (c3_ > 0.01f) {
-        slicerFlangeLfo_ += kTwoPi * 0.45f / kFs;
+        slicerFlangeLfo_ += kTwoPi * 0.45f / fs_;
         if (slicerFlangeLfo_ >= kTwoPi) slicerFlangeLfo_ -= kTwoPi;
         float dL = 24.f + (0.5f + 0.5f * std::sin(slicerFlangeLfo_)) * 180.f;
         float dR = 24.f + (0.5f + 0.5f * std::cos(slicerFlangeLfo_)) * 180.f;
@@ -941,7 +954,7 @@ void SP303EffectsProcessor::procSlicer(float& l, float& r) {
 // MFX 18: RING MOD (FREQUENCY, EFFECT LEVEL, DIRECT LEVEL)
 void SP303EffectsProcessor::procRingMod(float& l, float& r) {
     float freqHz = 35.f * std::pow(120.f, c1_); // 35 Hz .. 4200 Hz
-    ringPhase_ += kTwoPi * freqHz / kFs;
+    ringPhase_ += kTwoPi * freqHz / fs_;
     if (ringPhase_ >= kTwoPi) ringPhase_ -= kTwoPi;
     float mod = std::sin(ringPhase_);
     l = l * c3_ + (l * mod) * c2_ * 1.25f;
@@ -970,9 +983,9 @@ void SP303EffectsProcessor::procVoiceTrans(float& l, float& r) {
     float f2 = clampf(1450.f * scale, 500.f, 4600.f);
     float f3 = clampf(2650.f * scale, 1100.f, 7500.f);
 
-    vtFormant1L_.setBandpass(kFs, f1, 3.2f); vtFormant1R_.setBandpass(kFs, f1, 3.2f);
-    vtFormant2L_.setBandpass(kFs, f2, 3.8f); vtFormant2R_.setBandpass(kFs, f2, 3.8f);
-    vtFormant3L_.setBandpass(kFs, f3, 4.2f); vtFormant3R_.setBandpass(kFs, f3, 4.2f);
+    vtFormant1L_.setBandpass(fs_, f1, 3.2f); vtFormant1R_.setBandpass(fs_, f1, 3.2f);
+    vtFormant2L_.setBandpass(fs_, f2, 3.8f); vtFormant2R_.setBandpass(fs_, f2, 3.8f);
+    vtFormant3L_.setBandpass(fs_, f3, 4.2f); vtFormant3R_.setBandpass(fs_, f3, 4.2f);
 
     // Subtle pitch-coupled formant track
     float pRatio = std::pow(2.0f, (c1_ - 0.5f) * 0.65f);
@@ -994,8 +1007,8 @@ void SP303EffectsProcessor::procCenterCancel(float& l, float& r) {
     float center = 0.5f * (l + r);
 
     // Preserve/boost low-end center bass & high-end shimmer
-    ccLowL_.setLowpass(kFs, 190.f, 0.707f);
-    ccHighL_.setHighpass(kFs, 6500.f, 0.707f);
+    ccLowL_.setLowpass(fs_, 190.f, 0.707f);
+    ccHighL_.setHighpass(fs_, 6500.f, 0.707f);
     float lowCenter = ccLowL_.process(center) * (c2_ * 1.65f);
     float hiSide    = ccHighL_.process(side)  * (c3_ * 1.45f);
 

@@ -47,53 +47,79 @@ def draw_centered_text(draw, cx, cy, text, font, fill, tracking=0.0):
 def draw_rounded_rect(draw, x0, y0, x1, y1, r, fill=None, outline=None, width=1):
     draw.rounded_rectangle([x0, y0, x1, y1], radius=r, fill=fill, outline=outline, width=width)
 
-def draw_boss_logo(draw, x0, y0, h):
-    """Draw the iconic BOSS geometric square emblem + bold squared BOSS wordmark."""
+def draw_recko_logo(draw, x0, y0, h):
+    """Draw the bold geometric square [R] emblem + squared RECKO wordmark."""
     ink = (26, 26, 30, 255)
-    # Square emblem with stylized 'B' brackets
+    bg = (244, 246, 245, 255)
+    # Square emblem with stylized geometric 'R'
     s = h
     sw = max(2, int(s * 0.11))
     draw.rounded_rectangle([x0, y0, x0 + s, y0 + s], radius=s * 0.08, outline=ink, width=sw)
-    # Inner geometric B silhouette
-    ix0, iy0 = x0 + s * 0.22, y0 + s * 0.20
-    ix1, iy1 = x0 + s * 0.78, y0 + s * 0.80
-    ym = (iy0 + iy1) * 0.5
-    draw.rectangle([ix0, iy0, ix0 + s * 0.14, iy1], fill=ink)
-    draw.rounded_rectangle([ix0, iy0, ix1 - s * 0.04, ym + s * 0.05], radius=s * 0.08, outline=ink, width=int(sw * 0.9))
-    draw.rounded_rectangle([ix0, ym - s * 0.05, ix1, iy1], radius=s * 0.08, outline=ink, width=int(sw * 0.9))
+    ix0, iy0 = x0 + s * 0.23, y0 + s * 0.19
+    ix1, iy1 = x0 + s * 0.77, y0 + s * 0.81
+    ym = (iy0 + iy1) * 0.50
+    stem = s * 0.15
+    draw.rectangle([ix0, iy0, ix0 + stem, iy1], fill=ink)
+    draw.rounded_rectangle([ix0, iy0, ix1, ym + s * 0.06], radius=s * 0.08, outline=ink, width=int(sw * 0.92))
+    draw.line([(ix0 + stem * 1.1, ym + s * 0.02), (ix1 - s * 0.02, iy1 - s * 0.02)], fill=ink, width=int(sw * 1.15))
 
-    # Geometric squared letters B O S S
+    # Geometric squared letters R E C K O matching original vintage hardware proportion
     bx = x0 + s * 1.18
-    lw = s * 0.94
-    gap = s * 0.14
-    t = s * 0.23
-    r = s * 0.14
+    lw = s * 0.84
+    gap = s * 0.13
+    t = s * 0.22
+    r = s * 0.13
 
-    def draw_B(x):
-        draw.rounded_rectangle([x, y0, x + lw * 0.95, y0 + s * 0.54], radius=r, fill=ink)
-        draw.rounded_rectangle([x, y0 + s * 0.44, x + lw, y0 + s], radius=r, fill=ink)
-        # Cut inner holes
-        bg = (244, 246, 245, 255)
-        draw.rectangle([x + t, y0 + t * 0.85, x + lw * 0.95 - t * 0.9, y0 + s * 0.45], fill=bg)
-        draw.rectangle([x + t, y0 + s * 0.57, x + lw - t * 0.9, y0 + s - t * 0.85], fill=bg)
+    def draw_R(x):
+        draw.rounded_rectangle([x, y0, x + lw * 0.96, y0 + s * 0.56], radius=r, fill=ink)
+        draw.rectangle([x, y0 + s * 0.42, x + t, y0 + s], fill=ink)
+        # Inner bowl hole
+        draw.rectangle([x + t, y0 + t * 0.88, x + lw * 0.96 - t * 0.92, y0 + s * 0.44], fill=bg)
+        # Diagonal leg
+        draw.polygon([
+            (x + t * 1.45, y0 + s * 0.52),
+            (x + t * 2.50, y0 + s * 0.52),
+            (x + lw, y0 + s),
+            (x + lw - t * 1.15, y0 + s)
+        ], fill=ink)
+
+    def draw_E(x):
+        draw.rounded_rectangle([x, y0, x + lw * 0.92, y0 + s], radius=r, fill=ink)
+        draw.rectangle([x + t, y0 + t * 0.90, x + lw + 2, y0 + s * 0.41], fill=bg)
+        draw.rectangle([x + t, y0 + s * 0.59, x + lw + 2, y0 + s - t * 0.90], fill=bg)
+        # Trim middle bar slightly shorter
+        draw.rectangle([x + lw * 0.78, y0 + s * 0.40, x + lw + 2, y0 + s * 0.60], fill=bg)
+
+    def draw_C(x):
+        draw.rounded_rectangle([x, y0, x + lw * 0.95, y0 + s], radius=r * 1.35, fill=ink)
+        draw.rounded_rectangle([x + t, y0 + t * 0.90, x + lw + 2, y0 + s - t * 0.90], radius=r * 0.45, fill=bg)
+
+    def draw_K(x):
+        draw.rectangle([x, y0, x + t, y0 + s], fill=ink)
+        # Upper diagonal arm
+        draw.polygon([
+            (x + t * 0.90, y0 + s * 0.52),
+            (x + lw - t * 1.05, y0),
+            (x + lw, y0),
+            (x + t * 1.95, y0 + s * 0.52)
+        ], fill=ink)
+        # Lower diagonal leg
+        draw.polygon([
+            (x + t * 1.05, y0 + s * 0.46),
+            (x + t * 2.15, y0 + s * 0.46),
+            (x + lw, y0 + s),
+            (x + lw - t * 1.12, y0 + s)
+        ], fill=ink)
 
     def draw_O(x):
         draw.rounded_rectangle([x, y0, x + lw, y0 + s], radius=r * 1.4, fill=ink)
-        bg = (244, 246, 245, 255)
-        draw.rounded_rectangle([x + t, y0 + t * 0.9, x + lw - t, y0 + s - t * 0.9], radius=r * 0.5, fill=bg)
+        draw.rounded_rectangle([x + t, y0 + t * 0.90, x + lw - t, y0 + s - t * 0.90], radius=r * 0.5, fill=bg)
 
-    def draw_S(x):
-        draw.rounded_rectangle([x, y0, x + lw, y0 + s * 0.56], radius=r, fill=ink)
-        draw.rounded_rectangle([x, y0 + s * 0.42, x + lw, y0 + s], radius=r, fill=ink)
-        bg = (244, 246, 245, 255)
-        # Right notch top, left notch bottom
-        draw.rectangle([x + t, y0 + t * 0.85, x + lw + 2, y0 + s * 0.42], fill=bg)
-        draw.rectangle([x - 2, y0 + s * 0.58, x + lw - t, y0 + s - t * 0.85], fill=bg)
-
-    draw_B(bx)
-    draw_O(bx + (lw + gap) * 1)
-    draw_S(bx + (lw + gap) * 2)
-    draw_S(bx + (lw + gap) * 3)
+    draw_R(bx)
+    draw_E(bx + (lw + gap) * 1)
+    draw_C(bx + (lw + gap) * 2)
+    draw_K(bx + (lw + gap) * 3)
+    draw_O(bx + (lw + gap) * 4)
 
 def draw_eurostile_digit(draw, cx, cy, digit_str, h, fill):
     """Draw chunky squared-off SP-303 pad numerals 1-8 matching hardware Eurostile Bold."""
@@ -181,7 +207,7 @@ def generate_faceplate_textures():
     # Exact colors measured from Screenshot_(394).png
     C_WHITE_BAR  = (244, 246, 245, 255)
     C_DARK_PANEL = (12, 13, 14, 255)
-    C_BOSS_RED   = (164, 22, 44, 255)   # Deep rich BOSS burgundy-crimson
+    C_BOSS_RED   = (164, 22, 44, 255)   # Deep rich crimson
     C_TICK_RED   = (178, 36, 52, 255)
     C_WHITE_INK  = (232, 232, 226, 255)
     C_DARK_INK   = (20, 20, 22, 255)
@@ -193,14 +219,14 @@ def generate_faceplate_textures():
     dr.rectangle([hx0, hy0, hx1, hy1], fill=92)
     dm.rectangle([hx0, hy0, hx1, hy1], fill=18)
 
-    # BOSS logo (left)
-    draw_boss_logo(d, px(0.112), py(0.052), py(0.025))
+    # RECKO logo (left)
+    draw_recko_logo(d, px(0.112), py(0.052), py(0.025))
 
-    # Dr. Sample + SP-303 (right)
-    f_dr = load_font(FONT_REG, py(0.0245))
-    f_sp = load_font(FONT_BOLD, py(0.0255))
-    draw_centered_text(d, px(0.626), py(0.0665), "Dr. Sample", f_dr, (30, 31, 34, 255), tracking=1.5)
-    draw_centered_text(d, px(0.816), py(0.0665), "SP-303", f_sp, (18, 19, 22, 255), tracking=1.0)
+    # Mr. MR303 (right)
+    f_mr = load_font(FONT_REG, py(0.0245))
+    f_model = load_font(FONT_BOLD, py(0.0255))
+    draw_centered_text(d, px(0.712), py(0.0665), "Mr.", f_mr, (30, 31, 34, 255), tracking=1.2)
+    draw_centered_text(d, px(0.816), py(0.0665), "MR303", f_model, (18, 19, 22, 255), tracking=1.0)
 
     # 2. Upper Deep-Black Satin Polycarbonate Control Panel (x=0.112..0.878, y=0.087..0.433)
     px0, py0, px1, py1 = px(0.112), py(0.087), px(0.878), py(0.433)

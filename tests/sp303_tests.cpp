@@ -363,6 +363,69 @@ int main() {
         fs::remove(songMp3);
     }
 
-    std::cout << "\nALL MR.RECKO MR-303 DSP, HARDWARE STATE, MIDI, RECORDING, SONG ARRANGER & UI TESTS PASSED!\n";
+    // 9. Host Sample Rate Sync & Tempo Accuracy (48 kHz vs 44.1 kHz!)
+    {
+        SP303Machine sp48;
+        sp48.powerOn(true);
+        sp48.setHostSampleRate(48000.0);
+        check(std::fabs(sp48.hostSampleRate() - 48000.0) < 0.1, "SP303Machine accepts 48 kHz host sample rate");
+
+        // Trigger Factory Demo Pattern A1 (2 bars @ 92 BPM = 5.21739s) inside Song Arranger step 0 -> step 1
+        sp48.setSongStep(0, 0);
+        sp48.setSongStep(1, 0);
+        sp48.startSongPlay(0);
+
+        // At 48 kHz, 5.15s = 247,200 frames -> must STILL be on step 0 (not prematurely jumped at 44.1k timing!)
+        std::vector<float> buf48(480 * 2, 0.f);
+        for (int b = 0; b < 515; ++b) sp48.processAudioBlock(nullptr, buf48.data(), 480, 0);
+        check(sp48.getSongSnapshot().currentStep == 0, "48 kHz sequencer stays on step 0 at 5.15s (no +8.8% tempo drift)");
+        // Advance another 0.15s (to 5.30s > 5.217s) -> must now be on step 1!
+        for (int b = 0; b < 15; ++b) sp48.processAudioBlock(nullptr, buf48.data(), 480, 0);
+        check(sp48.getSongSnapshot().currentStep == 1, "48 kHz sequencer advances to step 1 accurately at 5.22s");
+    }
+
+    // 10. Precision MARK Zero-Crossing Snap, Tight 30ms Chop & Visual Waveform API
+    {
+        SP303Machine mSp;
+        mSp.powerOn(true);
+        // Generate clean 220 Hz sine wave on Bank B Pad 4 (zero crossings every ~100 frames at 44.1 kHz)
+        std::string sineWav = (tmpDir / "mr303_zc_test.wav").string();
+        {
+            SampleSlot s;
+            s.hasData = true;
+            s.isStereo = false;
+            s.sampleRate = 44100;
+            s.left.resize(44100);
+            for (int i = 0; i < 44100; ++i) s.left[i] = 0.8f * std::sin(2.0f * 3.14159265f * 220.0f * i / 44100.0f);
+            s.startFrame = 0; s.endFrame = 44100;
+            exportSlotToWav(sineWav, s, false);
+        }
+        check(mSp.loadAudioToPad(1, 3, sineWav), "Loaded 220 Hz sine test WAV to Bank B Pad 4");
+        // Apply tight 30ms chop (1323 frames) with zero-crossing snap!
+        check(mSp.setPadStartEnd(1, 3, 10025, 11348, true), "setPadStartEnd accepts tight 30ms chop");
+        auto snap = mSp.getPadWaveformSnapshot(1, 3);
+        check(snap.hasData && snap.markActive, "Pad waveform snapshot reflects active MARK");
+        check(std::fabs(snap.left[snap.startFrame]) < 0.08f, "Zero-crossing snap lands START right on zero crossing");
+        check(std::fabs(snap.left[snap.endFrame]) < 0.08f, "Zero-crossing snap lands END right on zero crossing");
+
+        // 11. Sample Browser Preview Decoder & Built-in Audition Mixer
+        std::vector<float> pL, pR;
+        int pSr = 0, pCh = 0;
+        check(decodeAudioFileForPreview(sineWav, pL, pR, pSr, pCh, 10.0) && pL.size() == 44100,
+              "decodeAudioFileForPreview decodes WAV cleanly for waveform & audition");
+        mSp.startAudition(pL, pR, pSr, false, 0, -1);
+        check(mSp.getAuditionState().playing, "Built-in audition player enters playing state");
+        std::vector<float> audOut(1024 * 2, 0.f);
+        mSp.processAudioBlock(nullptr, audOut.data(), 1024, 0);
+        double audRms = 0.0;
+        for (float v : audOut) audRms += v * v;
+        audRms = std::sqrt(audRms / audOut.size());
+        check(audRms > 0.15, "Built-in audition player mixes clean preview audio through master callback");
+        mSp.stopAudition();
+        check(!mSp.getAuditionState().playing, "stopAudition halts preview cleanly");
+        fs::remove(sineWav);
+    }
+
+    std::cout << "\nALL RECKO MR. MR303 DSP, SYNC, TEMPO, MARK, AUDITION, SONG ARRANGER & UI TESTS PASSED!\n";
     return 0;
 }
