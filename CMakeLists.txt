@@ -34,6 +34,7 @@ if(WIN32)
         uuid
     )
     if(MINGW)
+        target_compile_definitions(MrRecko-MR303 PRIVATE MR303_EMBED_MANIFEST)
         target_link_options(MrRecko-MR303 PRIVATE -static -static-libgcc -static-libstdc++ -municode)
     endif()
     if(MSVC)

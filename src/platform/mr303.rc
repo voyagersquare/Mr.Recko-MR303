@@ -1,6 +1,6 @@
 #include "resource.h"
 
-#ifndef _MSC_VER
+#ifdef MR303_EMBED_MANIFEST
 IDR_MANIFEST 24 "mr303.manifest"
 #endif
 IDR_PNG_BASE RCDATA "../../assets/sp303_base.png"
