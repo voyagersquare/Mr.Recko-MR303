@@ -4,8 +4,8 @@
 
 namespace mr303::ui {
 
-constexpr int kBaseWidth  = 840;
-constexpr int kBaseHeight = 1210;
+constexpr int kBaseWidth  = 1000;
+constexpr int kBaseHeight = 1440;
 constexpr int kKnobFrames = 65;
 constexpr int kKnobSpriteSize = 148;
 

@@ -4,8 +4,8 @@ All coordinates are normalized [0..1] in top-left image space (matching Screensh
 Real unit dimensions: 170 mm (W) x 241 mm (D) x 67 mm (H).
 """
 
-CANVAS_W = 840
-CANVAS_H = 1210
+CANVAS_W = 1000
+CANVAS_H = 1440
 
 # Normalized bounding boxes: (cx, cy, w, h)
 KNOBS = [

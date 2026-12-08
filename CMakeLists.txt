@@ -7,6 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(MR303_CORE_SOURCES
     src/core/third_party_impl.cpp
     src/core/audio_io.cpp
+    src/core/midi_mapper.cpp
     src/core/sp303_machine.cpp
     src/dsp/sp303_effects.cpp
     src/dsp/voice_engine.cpp
@@ -20,6 +21,7 @@ if(WIN32)
     enable_language(RC)
     add_executable(MrRecko-MR303 WIN32
         src/platform/win32_main.cpp
+        src/platform/asio_host.cpp
         src/platform/mr303.rc
     )
     target_link_libraries(MrRecko-MR303 PRIVATE

@@ -177,20 +177,20 @@ def generate_faceplate_textures():
     dr = ImageDraw.Draw(rough)
     dm = ImageDraw.Draw(metal)
 
-    # Colors sampled directly from Screenshot_(391).png
+    # Colors sampled directly from Screenshot_(391).png (rich deep black polycarbonate upper panel)
     C_WHITE_BAR = (237, 238, 239, 255)
-    C_DARK_PANEL = (28, 28, 31, 255)
+    C_DARK_PANEL = (7, 7, 9, 255)
     C_BOSS_RED   = (206, 36, 46, 255)
     C_TICK_RED   = (210, 44, 52, 255)
-    C_WHITE_INK  = (242, 243, 245, 255)
-    C_DARK_INK   = (28, 29, 34, 255)
-    C_BANK_BOX   = (28, 29, 34, 255)
+    C_WHITE_INK  = (244, 245, 247, 255)
+    C_DARK_INK   = (24, 25, 30, 255)
+    C_BANK_BOX   = (14, 14, 17, 255)
 
     # 1. Top white header bar (y=0.045..0.087)
     hx0, hy0, hx1, hy1 = px(0.062), py(0.045), px(0.931), py(0.087)
     d.rectangle([hx0, hy0, hx1, hy1], fill=C_WHITE_BAR)
-    dr.rectangle([hx0, hy0, hx1, hy1], fill=110)
-    dm.rectangle([hx0, hy0, hx1, hy1], fill=15)
+    dr.rectangle([hx0, hy0, hx1, hy1], fill=105)
+    dm.rectangle([hx0, hy0, hx1, hy1], fill=12)
 
     # BOSS logo (left)
     draw_boss_logo(d, px(0.112), py(0.052), py(0.025))
@@ -201,17 +201,18 @@ def generate_faceplate_textures():
     draw_centered_text(d, px(0.626), py(0.0665), "Dr. Sample", f_dr, (35, 36, 40, 255), tracking=1.5)
     draw_centered_text(d, px(0.816), py(0.0665), "SP-303", f_sp, (24, 25, 28, 255), tracking=1.0)
 
-    # 2. Upper Matte Charcoal Panel (x=0.112..0.878, y=0.087..0.433)
+    # 2. Upper Deep-Black Polycarbonate Control Panel (x=0.112..0.878, y=0.087..0.433)
+    # Semi-gloss smooth plastic roughness (58) catches subtle realistic plastic reflection in Cycles!
     px0, py0, px1, py1 = px(0.112), py(0.087), px(0.878), py(0.433)
     d.rectangle([px0, py0, px1, py1], fill=C_DARK_PANEL)
-    dr.rectangle([px0, py0, px1, py1], fill=165)
-    dm.rectangle([px0, py0, px1, py1], fill=8)
+    dr.rectangle([px0, py0, px1, py1], fill=58)
+    dm.rectangle([px0, py0, px1, py1], fill=0)
 
     # Subtle vertical hairline divider between VOLUME and EFFECTS CONTROL
     d.line([(px(0.300), py(0.095)), (px(0.300), py(0.254))], fill=(75, 76, 82, 255), width=2)
 
     # EFFECTS CONTROL red banner line + label
-    ec_y = py(0.0985)
+    ec_y = py(0.0965)
     d.line([(px(0.316), ec_y), (px(0.464), ec_y)], fill=C_BOSS_RED, width=5)
     d.line([(px(0.712), ec_y), (px(0.864), ec_y)], fill=C_BOSS_RED, width=5)
     f_ec = load_font(FONT_BOLD, py(0.0145))
@@ -219,14 +220,14 @@ def generate_faceplate_textures():
 
     # VOLUME & CTRL 1/2/3 titles
     f_vol = load_font(FONT_BOLD, py(0.0155))
-    f_ctl = load_font(FONT_BOLD, py(0.0125))
+    f_ctl = load_font(FONT_BOLD, py(0.0122))
     f_sub = load_font(FONT_BOLD, py(0.0112))
     f_tiny = load_font(FONT_BOLD, py(0.0098))
 
-    draw_centered_text(d, px(0.207), py(0.103), "VOLUME", f_vol, C_WHITE_INK, tracking=1.0)
-    draw_centered_text(d, px(0.402), py(0.114), "CTRL 1", f_ctl, C_WHITE_INK)
-    draw_centered_text(d, px(0.591), py(0.114), "CTRL 2", f_ctl, C_WHITE_INK)
-    draw_centered_text(d, px(0.778), py(0.114), "CTRL 3/MFX", f_ctl, C_WHITE_INK)
+    draw_centered_text(d, px(0.207), py(0.102), "VOLUME", f_vol, C_WHITE_INK, tracking=1.0)
+    draw_centered_text(d, px(0.402), py(0.110), "CTRL 1", f_ctl, C_WHITE_INK)
+    draw_centered_text(d, px(0.591), py(0.110), "CTRL 2", f_ctl, C_WHITE_INK)
+    draw_centered_text(d, px(0.778), py(0.110), "CTRL 3/MFX", f_ctl, C_WHITE_INK)
 
     # Radial Tick Rings around each knob (-135° to +135° where 0° = 12 o'clock)
     for kb in KNOBS:

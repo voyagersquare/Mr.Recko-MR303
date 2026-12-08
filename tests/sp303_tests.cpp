@@ -1,5 +1,7 @@
 #include "core/audio_io.h"
+#include "core/midi_mapper.h"
 #include "core/sp303_machine.h"
+#include "core/wav_recorder.h"
 #include "dsp/sp303_effects.h"
 #include "ui/sp303_renderer.h"
 #include <cassert>
@@ -198,6 +200,42 @@ int main() {
     renderer.renderFrame(uiSp.getUiSnapshot(), nonePressed);
     check(renderer.saveFramePng((tmpDir / "mr303_cpp_boot_303.png").string()), "C++ SP303Renderer exports boot '303' PNG");
 
-    std::cout << "\nALL MR.RECKO MR-303 DSP, HARDWARE STATE & UI TESTS PASSED!\n";
+    // 5. Verify Universal MIDI Mapper (Akai MPD/MPC/MPK preset + Interactive MIDI Learn)
+    {
+        MidiMapper mapper;
+        mapper.setPreset(MidiControllerPreset::AkaiMpdMpcMpk);
+        uiSp.powerOn(true);
+        // Akai MPK/MPD Q-Link CC 70 -> CTRL 1
+        mapper.handleMidiMessage(0xB0, 70, 100, uiSp);
+        check(std::fabs(uiSp.getUiSnapshot().knobValues[ui::KNOB_CTRL1] - (100.f / 127.f)) < 0.02f,
+              "Akai MPD/MPC/MPK Q-Link CC 70 controls CTRL 1");
+        // Interactive MIDI Learn on CTRL 2 with arbitrary CC 99 on Ch 5
+        mapper.beginLearnKnob(ui::KNOB_CTRL2);
+        bool learned = mapper.handleMidiMessage(0xB4, 99, 64, uiSp);
+        check(learned && !mapper.isLearning(), "Interactive MIDI Learn binds custom CC 99 to CTRL 2");
+        mapper.handleMidiMessage(0xB4, 99, 127, uiSp);
+        check(uiSp.getUiSnapshot().knobValues[ui::KNOB_CTRL2] > 0.98f, "Learned MIDI CC 99 drives CTRL 2");
+    }
+
+    // 6. Verify PC Loopback StereoRingBuffer & Master WavStreamRecorder
+    {
+        StereoRingBuffer ring(1024);
+        std::vector<float> testFrames(256 * 2, 0.25f), readFrames(256 * 2, 0.f);
+        ring.push(testFrames.data(), 256);
+        ring.pop(readFrames.data(), 256);
+        check(std::fabs(readFrames[0] - 0.25f) < 1e-5f && std::fabs(readFrames[511] - 0.25f) < 1e-5f,
+              "WASAPI PC Loopback StereoRingBuffer transfers audio accurately");
+
+        WavStreamRecorder rec;
+        std::string recPath = (tmpDir / "mr303_master_rec_test.wav").string();
+        check(rec.start(recPath, 44100), "Master WavStreamRecorder starts");
+        rec.writeFrames(testFrames.data(), 256);
+        rec.stop();
+        check(fs::exists(recPath) && fs::file_size(recPath) == 44 + 256 * 4,
+              "Master WavStreamRecorder writes valid 16-bit stereo WAV");
+        fs::remove(recPath);
+    }
+
+    std::cout << "\nALL MR.RECKO MR-303 DSP, HARDWARE STATE, MIDI, RECORDING & UI TESTS PASSED!\n";
     return 0;
 }

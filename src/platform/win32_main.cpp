@@ -12,8 +12,11 @@
 #include <mmsystem.h>
 #include <shellapi.h>
 
+#include "core/midi_mapper.h"
 #include "core/sp303_machine.h"
+#include "core/wav_recorder.h"
 #include "miniaudio.h"
+#include "platform/asio_host.h"
 #include "platform/resource.h"
 #include "ui/sp303_layout.h"
 #include "ui/sp303_renderer.h"
@@ -30,11 +33,21 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// Menu command IDs
+enum class AudioBackendMode : int {
+    Wasapi = 0,
+    Asio   = 1
+};
+
+enum class CaptureSourceMode : int {
+    MicOrLineIn   = 0,
+    PcSystemAudio = 1 // WASAPI Loopback (YouTube, Spotify, DAW, Windows PC audio!)
+};
+
 enum CmdId : UINT {
     IDM_FILE_LOAD_PAD = 1001,
     IDM_FILE_EXPORT_WAV,
     IDM_FILE_EXPORT_TRIM,
+    IDM_FILE_RECORD_MASTER,
     IDM_FILE_SAVE_STATE,
     IDM_FILE_LOAD_STATE,
     IDM_FILE_RESET_FACTORY,
@@ -50,11 +63,26 @@ enum CmdId : UINT {
     IDM_CARD_IMPORT_D,
     IDM_CARD_OPEN_DIR,
 
-    IDM_POWER_TOGGLE = 1201,
+    IDM_AUDIO_USE_WASAPI = 1201,
+    IDM_AUDIO_ASIO_PANEL,
+    IDM_AUDIO_SRC_MIC,
+    IDM_AUDIO_SRC_PC_LOOPBACK,
+    IDM_AUDIO_MONITOR_LOOPBACK,
+    IDM_AUDIO_REFRESH_DEVS,
+
+    IDM_POWER_TOGGLE = 1250,
+    IDM_VIEW_FULLSCREEN,
     IDM_HELP_SHORTCUTS = 1301,
     IDM_HELP_ABOUT,
 
-    IDM_MIDI_SYNC_AUTO = 1401,
+    IDM_MIDI_ALL_DEVS = 1401,
+    IDM_MIDI_NONE_DEV,
+    IDM_MIDI_REFRESH,
+    IDM_MIDI_LEARN_NEXT,
+    IDM_MIDI_LEARN_CANCEL,
+    IDM_MIDI_LEARN_CLEAR,
+    IDM_MIDI_OMNI_CH,
+    IDM_MIDI_SYNC_AUTO,
     IDM_MIDI_SYNC_TEMPO,
     IDM_MIDI_SYNC_OFF,
     IDM_MIDI_RHYTHM_MAP,
@@ -62,12 +90,17 @@ enum CmdId : UINT {
     IDM_CTX_LOAD_PAD = 1501,
     IDM_CTX_EXPORT_FULL,
     IDM_CTX_EXPORT_TRIM,
+    IDM_CTX_LEARN_PAD,
     IDM_CTX_CLEAR_PAD,
+    IDM_CTX_LEARN_KNOB,
+    IDM_CTX_RESET_KNOB,
 
-    IDM_AUDIO_OUT_BASE = 2000, // 2000..2099
-    IDM_AUDIO_IN_BASE  = 2100, // 2100..2199
-    IDM_MIDI_DEV_BASE  = 2200, // 2200..2299
-    IDM_MIDI_CH_BASE   = 2300, // 2300..2315
+    IDM_AUDIO_OUT_BASE  = 2000, // 2000..2099
+    IDM_AUDIO_IN_BASE   = 2100, // 2100..2199
+    IDM_ASIO_DRV_BASE   = 2150, // 2150..2199
+    IDM_MIDI_DEV_BASE   = 2200, // 2200..2299
+    IDM_MIDI_CH_BASE    = 2300, // 2300..2315
+    IDM_MIDI_PRESET_BASE = 2350 // 2350..2365
 };
 
 std::string wideToUtf8(const std::wstring& ws) {
@@ -89,8 +122,7 @@ std::wstring utf8ToWide(const std::string& s) {
 std::string getExeDirUtf8() {
     wchar_t buf[MAX_PATH]{};
     GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    fs::path p(buf);
-    return wideToUtf8(p.parent_path().wstring());
+    return wideToUtf8(fs::path(buf).parent_path().wstring());
 }
 
 bool isModifierControl(int id) {
@@ -111,34 +143,55 @@ struct AppState {
     HMENU hMenu = nullptr;
     HMENU hAudioOutMenu = nullptr;
     HMENU hAudioInMenu = nullptr;
+    HMENU hAsioMenu = nullptr;
     HMENU hMidiDevMenu = nullptr;
 
     mr303::SP303Machine machine;
+    mr303::MidiMapper midiMapper;
+    mr303::WavStreamRecorder masterRecorder;
+    mr303::StereoRingBuffer loopbackRing{32768};
     mr303::ui::SP303Renderer renderer;
 
-    // Audio engine (miniaudio WASAPI duplex / playback fallback)
+    // Audio Backend (WASAPI + Loopback OR Native ASIO 2.x)
+    AudioBackendMode backendMode = AudioBackendMode::Wasapi;
+    CaptureSourceMode captureSource = CaptureSourceMode::MicOrLineIn;
+    bool monitorLoopbackLive = false;
+
     ma_context maCtx{};
     bool maCtxInit = false;
     ma_device audioDev{};
     bool audioDevInit = false;
     bool audioDuplex = false;
-    int selectedOutIdx = -1; // -1 = system default
-    int selectedInIdx  = -1; // -1 = system default
+
+    // Dedicated WASAPI Loopback device for sampling PC System Audio (YouTube/Spotify/Windows!)
+    ma_device loopbackDev{};
+    bool loopbackDevInit = false;
+
+    int selectedOutIdx = -1;
+    int selectedInIdx  = -1;
     std::vector<ma_device_info> playbackDevs;
     std::vector<ma_device_info> captureDevs;
+    std::vector<float> audioScratchIn;
 
-    // WinMM MIDI IN
-    HMIDIIN hMidiIn = nullptr;
-    int selectedMidiDev = -1;
+    // ASIO Host
+    mr303::platform::AsioHost asioHost;
+    std::vector<mr303::platform::AsioDriverDesc> asioDrivers;
+    int selectedAsioIdx = -1;
+
+    // WinMM MIDI IN (supports opening ALL connected controllers simultaneously!)
+    std::vector<HMIDIIN> openMidiHandles;
+    int selectedMidiMode = -2; // -2 = ALL connected MIDI devices, -1 = None, >=0 = specific port index
+    bool midiLearnArmNextClick = false;
 
     // Directories
     std::string dataDir;
     std::string smartMediaDir;
+    std::string midiMapPath;
 
     // UI Interaction State
     std::array<bool, mr303::ui::kControlCount> mouseHeld{};
     std::array<bool, mr303::ui::kControlCount> keyHeld{};
-    std::array<bool, mr303::ui::kControlCount> latchedMod{}; // right-click latched modifier!
+    std::array<bool, mr303::ui::kControlCount> latchedMod{};
     int activeMouseControl = -1;
     int activeDragKnob = -1;
     bool draggingMicWheel = false;
@@ -147,24 +200,104 @@ struct AppState {
     int hoveredControl = -1;
     int hoveredKnob = -1;
     int contextPadLocal = 0;
+    int contextKnobId = 0;
 
-    // Offscreen DIB for flicker-free StretchDIBits
+    // Rendering & Fullscreen
     BITMAPINFO dibInfo{};
+    HBRUSH bgBrush = nullptr;
+    bool isFullscreen = false;
+    WINDOWPLACEMENT savedPlacement{sizeof(WINDOWPLACEMENT)};
 };
 
 AppState* g_app = nullptr;
 
-// Miniaudio Real-Time Audio Callback
-void audioDataCallback(ma_device* pDevice, void* pOutput, const void* pInput, ma_uint32 frameCount) {
+// Exact aspect-ratio-preserving destination rect centered in client area (fixes maximized & fullscreen!)
+RECT calcSamplerRect(HWND hwnd, int srcW, int srcH) {
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    int cw = std::max<int>(1, rc.right - rc.left);
+    int ch = std::max<int>(1, rc.bottom - rc.top);
+    double srcAspect = static_cast<double>(srcW) / static_cast<double>(std::max(1, srcH));
+    double dstAspect = static_cast<double>(cw) / static_cast<double>(ch);
+
+    int dw, dh;
+    if (dstAspect > srcAspect) {
+        dh = ch;
+        dw = static_cast<int>(std::round(dh * srcAspect));
+    } else {
+        dw = cw;
+        dh = static_cast<int>(std::round(dw / srcAspect));
+    }
+    int ox = (cw - dw) / 2;
+    int oy = (ch - dh) / 2;
+    return RECT{ox, oy, ox + dw, oy + dh};
+}
+
+void getClientNormCoords(HWND hwnd, int mx, int my, float& nx, float& ny) {
+    int sw = g_app ? g_app->renderer.width() : mr303::ui::kBaseWidth;
+    int sh = g_app ? g_app->renderer.height() : mr303::ui::kBaseHeight;
+    RECT sr = calcSamplerRect(hwnd, sw, sh);
+    float dw = static_cast<float>(std::max<LONG>(1, sr.right - sr.left));
+    float dh = static_cast<float>(std::max<LONG>(1, sr.bottom - sr.top));
+    nx = static_cast<float>(mx - sr.left) / dw;
+    ny = static_cast<float>(my - sr.top) / dh;
+}
+
+void updateWindowTitle(AppState& app) {
+    std::wstring title = L"Mr.Recko MR-303 — BOSS SP-303 Dr. Sample";
+    if (app.backendMode == AudioBackendMode::Asio && app.asioHost.isRunning()) {
+        title += L"  [ASIO: " + utf8ToWide(app.asioHost.activeDriverName()) + L"]";
+    } else if (app.captureSource == CaptureSourceMode::PcSystemAudio) {
+        title += L"  [PC Audio Loopback Input]";
+    }
+    if (app.masterRecorder.isRecording()) {
+        title += L"  ● REC WAV";
+    }
+    if (app.midiLearnArmNextClick) {
+        title += L"  [MIDI LEARN: Click any Pad/Button/Knob]";
+    } else if (app.midiMapper.isLearning()) {
+        title += L"  [" + utf8ToWide(app.midiMapper.learnPromptText()) + L"]";
+    }
+    if (app.hwnd) SetWindowTextW(app.hwnd, title.c_str());
+}
+
+// WASAPI Loopback Capture Callback (captures Windows PC System Audio!)
+void loopbackDataCallback(ma_device* pDevice, void* /*pOutput*/, const void* pInput, ma_uint32 frameCount) {
+    auto* app = static_cast<AppState*>(pDevice->pUserData);
+    if (!app || !pInput || frameCount == 0) return;
+    app->loopbackRing.push(static_cast<const float*>(pInput), frameCount);
+}
+
+// Unified Audio Block Processing (called from either WASAPI or ASIO!)
+void processUnifiedAudio(AppState& app, const float* hwIn, float* outStereo, int numFrames, int hwInCh) {
+    const float* feedIn = hwIn;
+    int feedCh = hwInCh;
+
+    if (app.captureSource == CaptureSourceMode::PcSystemAudio && app.loopbackDevInit) {
+        if (static_cast<int>(app.audioScratchIn.size()) < numFrames * 2) {
+            app.audioScratchIn.resize(static_cast<size_t>(numFrames) * 2);
+        }
+        app.loopbackRing.pop(app.audioScratchIn.data(), static_cast<size_t>(numFrames));
+        feedIn = app.audioScratchIn.data();
+        feedCh = 2;
+    }
+
+    app.machine.processAudioBlock(feedIn, outStereo, numFrames, feedCh);
+
+    // Record master stereo output to WAV file if session recording is active
+    if (app.masterRecorder.isRecording()) {
+        app.masterRecorder.writeFrames(outStereo, numFrames);
+    }
+}
+
+void wasapiDataCallback(ma_device* pDevice, void* pOutput, const void* pInput, ma_uint32 frameCount) {
     auto* app = static_cast<AppState*>(pDevice->pUserData);
     if (!app) return;
     int inCh = app->audioDuplex ? static_cast<int>(pDevice->capture.channels) : 0;
-    app->machine.processAudioBlock(static_cast<const float*>(pInput),
-                                   static_cast<float*>(pOutput),
-                                   static_cast<int>(frameCount), inCh);
+    processUnifiedAudio(*app, static_cast<const float*>(pInput), static_cast<float*>(pOutput),
+                        static_cast<int>(frameCount), inCh);
 }
 
-// WinMM MIDI Input Callback
 void CALLBACK midiInCallback(HMIDIIN /*hMidiIn*/, UINT wMsg, DWORD_PTR dwInstance, DWORD_PTR dwParam1, DWORD_PTR /*dwParam2*/) {
     auto* app = reinterpret_cast<AppState*>(dwInstance);
     if (!app) return;
@@ -172,30 +305,104 @@ void CALLBACK midiInCallback(HMIDIIN /*hMidiIn*/, UINT wMsg, DWORD_PTR dwInstanc
         uint8_t status = static_cast<uint8_t>(dwParam1 & 0xFF);
         uint8_t data1  = static_cast<uint8_t>((dwParam1 >> 8) & 0xFF);
         uint8_t data2  = static_cast<uint8_t>((dwParam1 >> 16) & 0xFF);
-        app->machine.onMidiShortMessage(status, data1, data2);
+        if (app->midiMapper.handleMidiMessage(status, data1, data2, app->machine)) {
+            app->midiMapper.saveToFile(app->midiMapPath);
+            if (app->hwnd) PostMessageW(app->hwnd, WM_APP + 1, 0, 0);
+        }
     }
 }
 
-bool startAudioDevice(AppState& app) {
+void stopLoopbackCapture(AppState& app) {
+    if (app.loopbackDevInit) {
+        ma_device_uninit(&app.loopbackDev);
+        app.loopbackDevInit = false;
+    }
+    app.loopbackRing.clear();
+}
+
+bool startLoopbackCapture(AppState& app) {
+    stopLoopbackCapture(app);
+    if (!app.maCtxInit) {
+        if (ma_context_init(nullptr, 0, nullptr, &app.maCtx) != MA_SUCCESS) return false;
+        app.maCtxInit = true;
+    }
+    ma_device_config cfg = ma_device_config_init(ma_device_type_loopback);
+    cfg.sampleRate = mr303::kSampleRate;
+    cfg.capture.format = ma_format_f32;
+    cfg.capture.channels = 2;
+    if (app.selectedOutIdx >= 0 && app.selectedOutIdx < static_cast<int>(app.playbackDevs.size())) {
+        cfg.capture.pDeviceID = &app.playbackDevs[app.selectedOutIdx].id;
+    }
+    cfg.dataCallback = loopbackDataCallback;
+    cfg.pUserData = &app;
+
+    if (ma_device_init(&app.maCtx, &cfg, &app.loopbackDev) == MA_SUCCESS) {
+        if (ma_device_start(&app.loopbackDev) == MA_SUCCESS) {
+            app.loopbackDevInit = true;
+            return true;
+        }
+        ma_device_uninit(&app.loopbackDev);
+    }
+    return false;
+}
+
+void stopAllAudio(AppState& app) {
+    stopLoopbackCapture(app);
+    app.asioHost.stopAndClose();
     if (app.audioDevInit) {
         ma_device_uninit(&app.audioDev);
         app.audioDevInit = false;
+        app.audioDuplex = false;
     }
+}
+
+bool startAudioEngine(AppState& app, std::string* errOut = nullptr) {
+    stopAllAudio(app);
+
     if (!app.maCtxInit) {
         if (ma_context_init(nullptr, 0, nullptr, &app.maCtx) != MA_SUCCESS) return false;
         app.maCtxInit = true;
     }
 
-    // Enumerate devices
+    // Refresh WASAPI & ASIO lists
     ma_device_info* pPlay = nullptr; ma_uint32 nPlay = 0;
     ma_device_info* pCap  = nullptr; ma_uint32 nCap  = 0;
     if (ma_context_get_devices(&app.maCtx, &pPlay, &nPlay, &pCap, &nCap) == MA_SUCCESS) {
         app.playbackDevs.assign(pPlay, pPlay + nPlay);
         app.captureDevs.assign(pCap, pCap + nCap);
     }
+    app.asioDrivers = mr303::platform::AsioHost::enumerateDrivers();
 
-    // Try Duplex (playback + capture for EXT SOURCE & live sampling) first
-    if (!app.captureDevs.empty()) {
+    // Start PC System Audio Loopback capture if selected (works with BOTH WASAPI and ASIO output!)
+    if (app.captureSource == CaptureSourceMode::PcSystemAudio) {
+        startLoopbackCapture(app);
+    }
+
+    // Mode 1: Native Windows ASIO 2.x Driver
+    if (app.backendMode == AudioBackendMode::Asio &&
+        app.selectedAsioIdx >= 0 && app.selectedAsioIdx < static_cast<int>(app.asioDrivers.size())) {
+        std::string err;
+        bool ok = app.asioHost.openAndStart(
+            app.asioDrivers[app.selectedAsioIdx].clsid,
+            app.hwnd,
+            static_cast<double>(mr303::kSampleRate),
+            [&app](const float* inBuf, float* outBuf, int frames, int inCh) {
+                processUnifiedAudio(app, inBuf, outBuf, frames, inCh);
+            },
+            err);
+        if (ok) {
+            updateWindowTitle(app);
+            return true;
+        }
+        if (errOut) *errOut = err;
+        // Fallback safely to WASAPI if ASIO failed
+        app.backendMode = AudioBackendMode::Wasapi;
+        app.selectedAsioIdx = -1;
+    }
+
+    // Mode 2: Native Windows 11 WASAPI (Duplex when Mic/Line selected, Playback-only when Loopback selected!)
+    bool wantDuplex = (app.captureSource == CaptureSourceMode::MicOrLineIn && !app.captureDevs.empty());
+    if (wantDuplex) {
         ma_device_config cfg = ma_device_config_init(ma_device_type_duplex);
         cfg.sampleRate = mr303::kSampleRate;
         cfg.periodSizeInFrames = 256;
@@ -207,20 +414,20 @@ bool startAudioDevice(AppState& app) {
         cfg.capture.channels = 2;
         if (app.selectedInIdx >= 0 && app.selectedInIdx < static_cast<int>(app.captureDevs.size()))
             cfg.capture.pDeviceID = &app.captureDevs[app.selectedInIdx].id;
-        cfg.dataCallback = audioDataCallback;
+        cfg.dataCallback = wasapiDataCallback;
         cfg.pUserData = &app;
 
         if (ma_device_init(&app.maCtx, &cfg, &app.audioDev) == MA_SUCCESS) {
             if (ma_device_start(&app.audioDev) == MA_SUCCESS) {
                 app.audioDevInit = true;
                 app.audioDuplex = true;
+                updateWindowTitle(app);
                 return true;
             }
             ma_device_uninit(&app.audioDev);
         }
     }
 
-    // Graceful fallback to Playback-only if no microphone/line-in is enabled
     ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
     cfg.sampleRate = mr303::kSampleRate;
     cfg.periodSizeInFrames = 256;
@@ -228,13 +435,14 @@ bool startAudioDevice(AppState& app) {
     cfg.playback.channels = 2;
     if (app.selectedOutIdx >= 0 && app.selectedOutIdx < static_cast<int>(app.playbackDevs.size()))
         cfg.playback.pDeviceID = &app.playbackDevs[app.selectedOutIdx].id;
-    cfg.dataCallback = audioDataCallback;
+    cfg.dataCallback = wasapiDataCallback;
     cfg.pUserData = &app;
 
     if (ma_device_init(&app.maCtx, &cfg, &app.audioDev) == MA_SUCCESS) {
         if (ma_device_start(&app.audioDev) == MA_SUCCESS) {
             app.audioDevInit = true;
             app.audioDuplex = false;
+            updateWindowTitle(app);
             return true;
         }
         ma_device_uninit(&app.audioDev);
@@ -242,19 +450,36 @@ bool startAudioDevice(AppState& app) {
     return false;
 }
 
-void openMidiDevice(AppState& app, int devIdx) {
-    if (app.hMidiIn) {
-        midiInStop(app.hMidiIn);
-        midiInClose(app.hMidiIn);
-        app.hMidiIn = nullptr;
+void closeAllMidiDevices(AppState& app) {
+    for (HMIDIIN h : app.openMidiHandles) {
+        if (h) {
+            midiInStop(h);
+            midiInClose(h);
+        }
     }
-    app.selectedMidiDev = -1;
-    if (devIdx < 0) return;
-    if (midiInOpen(&app.hMidiIn, static_cast<UINT>(devIdx),
-                   reinterpret_cast<DWORD_PTR>(midiInCallback),
-                   reinterpret_cast<DWORD_PTR>(&app), CALLBACK_FUNCTION) == MMSYSERR_NOERROR) {
-        midiInStart(app.hMidiIn);
-        app.selectedMidiDev = devIdx;
+    app.openMidiHandles.clear();
+}
+
+void openMidiDevices(AppState& app, int mode) {
+    closeAllMidiDevices(app);
+    app.selectedMidiMode = mode;
+    if (mode == -1) return; // Disabled
+
+    UINT nMidi = midiInGetNumDevs();
+    auto tryOpen = [&](UINT idx) {
+        HMIDIIN h = nullptr;
+        if (midiInOpen(&h, idx, reinterpret_cast<DWORD_PTR>(midiInCallback),
+                       reinterpret_cast<DWORD_PTR>(&app), CALLBACK_FUNCTION) == MMSYSERR_NOERROR) {
+            midiInStart(h);
+            app.openMidiHandles.push_back(h);
+        }
+    };
+
+    if (mode == -2) {
+        // Open ALL connected MIDI controllers simultaneously!
+        for (UINT i = 0; i < nMidi; ++i) tryOpen(i);
+    } else if (mode >= 0 && static_cast<UINT>(mode) < nMidi) {
+        tryOpen(static_cast<UINT>(mode));
     }
 }
 
@@ -292,7 +517,7 @@ std::string openAudioFileDialog(HWND hwnd) {
     return {};
 }
 
-std::string saveWavFileDialog(HWND hwnd, const std::wstring& defaultName) {
+std::string saveWavFileDialog(HWND hwnd, const std::wstring& defaultName, const wchar_t* title = L"Export SP-303 WAV") {
     wchar_t fileBuf[MAX_PATH * 2]{};
     wcsncpy(fileBuf, defaultName.c_str(), MAX_PATH * 2 - 1);
     OPENFILENAMEW ofn{};
@@ -303,28 +528,70 @@ std::string saveWavFileDialog(HWND hwnd, const std::wstring& defaultName) {
     ofn.lpstrFile = fileBuf;
     ofn.nMaxFile = MAX_PATH * 2;
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER;
-    ofn.lpstrTitle = L"Export SP-303 Pad as WAV";
+    ofn.lpstrTitle = title;
     if (GetSaveFileNameW(&ofn)) return wideToUtf8(fileBuf);
     return {};
+}
+
+void toggleFullscreen(AppState& app) {
+    HWND hwnd = app.hwnd;
+    if (!hwnd) return;
+    DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+    if (!app.isFullscreen) {
+        MONITORINFO mi{sizeof(mi)};
+        if (GetWindowPlacement(hwnd, &app.savedPlacement) &&
+            GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &mi)) {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style & ~WS_OVERLAPPEDWINDOW);
+            SetWindowPos(hwnd, HWND_TOP,
+                         mi.rcMonitor.left, mi.rcMonitor.top,
+                         mi.rcMonitor.right - mi.rcMonitor.left,
+                         mi.rcMonitor.bottom - mi.rcMonitor.top,
+                         SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+            app.isFullscreen = true;
+        }
+    } else {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style | WS_OVERLAPPEDWINDOW);
+        SetWindowPlacement(hwnd, &app.savedPlacement);
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        app.isFullscreen = false;
+    }
+    InvalidateRect(hwnd, nullptr, TRUE);
 }
 
 void rebuildDynamicMenus(AppState& app) {
     if (!app.hMenu) return;
 
-    // Audio Output submenu
+    // ASIO Drivers submenu
+    while (DeleteMenu(app.hAsioMenu, 0, MF_BYPOSITION)) {}
+    if (app.asioDrivers.empty()) {
+        AppendMenuW(app.hAsioMenu, MF_STRING | MF_GRAYED, 0, L"(No ASIO drivers found — install ASIO4ALL / Interface driver)");
+    } else {
+        for (size_t i = 0; i < app.asioDrivers.size() && i < 48; ++i) {
+            std::wstring name = utf8ToWide(app.asioDrivers[i].name);
+            bool active = (app.backendMode == AudioBackendMode::Asio && app.selectedAsioIdx == static_cast<int>(i));
+            AppendMenuW(app.hAsioMenu, MF_STRING | (active ? MF_CHECKED : 0),
+                        IDM_ASIO_DRV_BASE + static_cast<UINT>(i), name.c_str());
+        }
+    }
+    EnableMenuItem(app.hMenu, IDM_AUDIO_ASIO_PANEL,
+                   MF_BYCOMMAND | ((app.backendMode == AudioBackendMode::Asio && app.asioHost.isRunning()) ? MF_ENABLED : MF_GRAYED));
+
+    // WASAPI Output submenu
     while (DeleteMenu(app.hAudioOutMenu, 0, MF_BYPOSITION)) {}
-    AppendMenuW(app.hAudioOutMenu, MF_STRING | (app.selectedOutIdx == -1 ? MF_CHECKED : 0),
-                IDM_AUDIO_OUT_BASE, L"System Default Output");
+    AppendMenuW(app.hAudioOutMenu, MF_STRING | (app.backendMode == AudioBackendMode::Wasapi && app.selectedOutIdx == -1 ? MF_CHECKED : 0),
+                IDM_AUDIO_OUT_BASE, L"System Default Output (WASAPI)");
     for (size_t i = 0; i < app.playbackDevs.size() && i < 64; ++i) {
         std::wstring name = utf8ToWide(app.playbackDevs[i].name);
-        UINT flags = MF_STRING | (app.selectedOutIdx == static_cast<int>(i) ? MF_CHECKED : 0);
-        AppendMenuW(app.hAudioOutMenu, flags, IDM_AUDIO_OUT_BASE + 1 + static_cast<UINT>(i), name.c_str());
+        bool chk = (app.backendMode == AudioBackendMode::Wasapi && app.selectedOutIdx == static_cast<int>(i));
+        AppendMenuW(app.hAudioOutMenu, MF_STRING | (chk ? MF_CHECKED : 0),
+                    IDM_AUDIO_OUT_BASE + 1 + static_cast<UINT>(i), name.c_str());
     }
 
-    // Audio Input submenu
+    // WASAPI Input submenu
     while (DeleteMenu(app.hAudioInMenu, 0, MF_BYPOSITION)) {}
     AppendMenuW(app.hAudioInMenu, MF_STRING | (app.selectedInIdx == -1 ? MF_CHECKED : 0),
-                IDM_AUDIO_IN_BASE, L"System Default Input (Line / Mic)");
+                IDM_AUDIO_IN_BASE, L"System Default Mic / Line In");
     for (size_t i = 0; i < app.captureDevs.size() && i < 64; ++i) {
         std::wstring name = utf8ToWide(app.captureDevs[i].name);
         UINT flags = MF_STRING | (app.selectedInIdx == static_cast<int>(i) ? MF_CHECKED : 0);
@@ -333,29 +600,48 @@ void rebuildDynamicMenus(AppState& app) {
 
     // MIDI Input submenu
     while (DeleteMenu(app.hMidiDevMenu, 0, MF_BYPOSITION)) {}
-    AppendMenuW(app.hMidiDevMenu, MF_STRING | (app.selectedMidiDev == -1 ? MF_CHECKED : 0),
-                IDM_MIDI_DEV_BASE, L"(None / Disabled)");
+    AppendMenuW(app.hMidiDevMenu, MF_STRING | (app.selectedMidiMode == -2 ? MF_CHECKED : 0),
+                IDM_MIDI_ALL_DEVS, L"All Connected MIDI Controllers (Akai / Roland / All)");
+    AppendMenuW(app.hMidiDevMenu, MF_STRING | (app.selectedMidiMode == -1 ? MF_CHECKED : 0),
+                IDM_MIDI_NONE_DEV, L"(Disabled)");
+    AppendMenuW(app.hMidiDevMenu, MF_SEPARATOR, 0, nullptr);
     UINT nMidi = midiInGetNumDevs();
     for (UINT i = 0; i < nMidi && i < 64; ++i) {
         MIDIINCAPSW caps{};
         if (midiInGetDevCapsW(i, &caps, sizeof(caps)) == MMSYSERR_NOERROR) {
-            UINT flags = MF_STRING | (app.selectedMidiDev == static_cast<int>(i) ? MF_CHECKED : 0);
-            AppendMenuW(app.hMidiDevMenu, flags, IDM_MIDI_DEV_BASE + 1 + i, caps.szPname);
+            UINT flags = MF_STRING | (app.selectedMidiMode == static_cast<int>(i) ? MF_CHECKED : 0);
+            AppendMenuW(app.hMidiDevMenu, flags, IDM_MIDI_DEV_BASE + i, caps.szPname);
         }
     }
 
-    // Sync checkboxes
+    // Update Master WAV Record text
+    ModifyMenuW(app.hMenu, IDM_FILE_RECORD_MASTER, MF_BYCOMMAND | MF_STRING, IDM_FILE_RECORD_MASTER,
+                app.masterRecorder.isRecording() ? L"■ &Stop Recording Master Output WAV\tCtrl+R"
+                                                 : L"● &Record Master Output to WAV...\tCtrl+R");
+
+    // Checkmarks
+    CheckMenuItem(app.hMenu, IDM_AUDIO_USE_WASAPI, MF_BYCOMMAND | (app.backendMode == AudioBackendMode::Wasapi ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(app.hMenu, IDM_AUDIO_SRC_MIC,    MF_BYCOMMAND | (app.captureSource == CaptureSourceMode::MicOrLineIn ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(app.hMenu, IDM_AUDIO_SRC_PC_LOOPBACK, MF_BYCOMMAND | (app.captureSource == CaptureSourceMode::PcSystemAudio ? MF_CHECKED : MF_UNCHECKED));
+
     CheckMenuItem(app.hMenu, IDM_CARD_INSERT,   MF_BYCOMMAND | (app.machine.isCardInserted() ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(app.hMenu, IDM_CARD_PROTECT,  MF_BYCOMMAND | (app.machine.isCardWriteProtect() ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(app.hMenu, IDM_INT_PROTECT,   MF_BYCOMMAND | (app.machine.isInternalProtect() ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(app.hMenu, IDM_UNLIMITED_MEM, MF_BYCOMMAND | (app.machine.isUnlimitedMemory() ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(app.hMenu, IDM_VIEW_FULLSCREEN, MF_BYCOMMAND | (app.isFullscreen ? MF_CHECKED : MF_UNCHECKED));
+
+    CheckMenuItem(app.hMenu, IDM_MIDI_OMNI_CH,    MF_BYCOMMAND | (app.midiMapper.omniChannel() ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(app.hMenu, IDM_MIDI_RHYTHM_MAP, MF_BYCOMMAND | (app.machine.rhythmModuleMap() ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(app.hMenu, IDM_MIDI_SYNC_AUTO,  MF_BYCOMMAND | (app.machine.midiSyncMode() == mr303::MidiSyncMode::Auto ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(app.hMenu, IDM_MIDI_SYNC_TEMPO, MF_BYCOMMAND | (app.machine.midiSyncMode() == mr303::MidiSyncMode::Tempo ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(app.hMenu, IDM_MIDI_SYNC_OFF,   MF_BYCOMMAND | (app.machine.midiSyncMode() == mr303::MidiSyncMode::Off ? MF_CHECKED : MF_UNCHECKED));
     for (int ch = 1; ch <= 16; ++ch) {
         CheckMenuItem(app.hMenu, IDM_MIDI_CH_BASE + (ch - 1),
-                      MF_BYCOMMAND | (app.machine.midiChannel() == ch ? MF_CHECKED : MF_UNCHECKED));
+                      MF_BYCOMMAND | (!app.midiMapper.omniChannel() && app.machine.midiChannel() == ch ? MF_CHECKED : MF_UNCHECKED));
+    }
+    for (int p = 0; p < static_cast<int>(mr303::MidiControllerPreset::kPresetCount); ++p) {
+        CheckMenuItem(app.hMenu, IDM_MIDI_PRESET_BASE + p,
+                      MF_BYCOMMAND | (static_cast<int>(app.midiMapper.preset()) == p ? MF_CHECKED : MF_UNCHECKED));
     }
 }
 
@@ -366,6 +652,8 @@ HMENU createMainMenu(AppState& app) {
     AppendMenuW(hFile, MF_STRING, IDM_FILE_LOAD_PAD,      L"&Load Sample to Current Pad...\tCtrl+O");
     AppendMenuW(hFile, MF_STRING, IDM_FILE_EXPORT_WAV,    L"&Export Current Pad to WAV...");
     AppendMenuW(hFile, MF_STRING, IDM_FILE_EXPORT_TRIM,   L"Export Current Pad (&Trimmed Mark) to WAV...");
+    AppendMenuW(hFile, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hFile, MF_STRING, IDM_FILE_RECORD_MASTER, L"● &Record Master Output to WAV...\tCtrl+R");
     AppendMenuW(hFile, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hFile, MF_STRING, IDM_FILE_SAVE_STATE,    L"&Save SP-303 State\tCtrl+S");
     AppendMenuW(hFile, MF_STRING, IDM_FILE_LOAD_STATE,    L"Re&load Saved State");
@@ -389,35 +677,59 @@ HMENU createMainMenu(AppState& app) {
     AppendMenuW(hBar, MF_POPUP, reinterpret_cast<UINT_PTR>(hCard), L"&SmartMedia");
 
     HMENU hAudio = CreatePopupMenu();
+    app.hAsioMenu     = CreatePopupMenu();
     app.hAudioOutMenu = CreatePopupMenu();
     app.hAudioInMenu  = CreatePopupMenu();
-    AppendMenuW(hAudio, MF_POPUP, reinterpret_cast<UINT_PTR>(app.hAudioOutMenu), L"Audio &Output Device");
-    AppendMenuW(hAudio, MF_POPUP, reinterpret_cast<UINT_PTR>(app.hAudioInMenu),  L"Audio &Input Device (Mic / Line In)");
-    AppendMenuW(hBar, MF_POPUP, reinterpret_cast<UINT_PTR>(hAudio), L"&Audio");
+    AppendMenuW(hAudio, MF_POPUP,  reinterpret_cast<UINT_PTR>(app.hAsioMenu), L"&ASIO Drivers (All Installed)");
+    AppendMenuW(hAudio, MF_STRING, IDM_AUDIO_ASIO_PANEL, L"Open ASIO &Control Panel...");
+    AppendMenuW(hAudio, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hAudio, MF_STRING, IDM_AUDIO_USE_WASAPI, L"Use &WASAPI Audio Engine");
+    AppendMenuW(hAudio, MF_POPUP,  reinterpret_cast<UINT_PTR>(app.hAudioOutMenu), L"WASAPI &Output Device");
+    AppendMenuW(hAudio, MF_POPUP,  reinterpret_cast<UINT_PTR>(app.hAudioInMenu),  L"WASAPI &Mic / Line Input Device");
+    AppendMenuW(hAudio, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hAudio, MF_STRING, IDM_AUDIO_SRC_MIC,         L"Sampling Input: &Microphone / Line-In / ASIO In");
+    AppendMenuW(hAudio, MF_STRING, IDM_AUDIO_SRC_PC_LOOPBACK, L"Sampling Input: &PC System Audio (WASAPI Loopback — YouTube/Spotify/Windows)");
+    AppendMenuW(hAudio, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hAudio, MF_STRING, IDM_AUDIO_REFRESH_DEVS, L"&Refresh Audio & ASIO Drivers");
+    AppendMenuW(hBar, MF_POPUP, reinterpret_cast<UINT_PTR>(hAudio), L"&Audio / ASIO");
 
     HMENU hMidi = CreatePopupMenu();
     app.hMidiDevMenu = CreatePopupMenu();
+    HMENU hMidiPresets = CreatePopupMenu();
+    for (int p = 0; p < static_cast<int>(mr303::MidiControllerPreset::kPresetCount); ++p) {
+        std::wstring lbl = utf8ToWide(mr303::midiPresetName(static_cast<mr303::MidiControllerPreset>(p)));
+        AppendMenuW(hMidiPresets, MF_STRING, IDM_MIDI_PRESET_BASE + p, lbl.c_str());
+    }
     HMENU hMidiCh = CreatePopupMenu();
+    AppendMenuW(hMidiCh, MF_STRING, IDM_MIDI_OMNI_CH, L"Omni (All Channels 1-16)");
+    AppendMenuW(hMidiCh, MF_SEPARATOR, 0, nullptr);
     for (int ch = 1; ch <= 16; ++ch) {
         wchar_t lbl[32]; swprintf(lbl, 32, L"Channel %d", ch);
         AppendMenuW(hMidiCh, MF_STRING, IDM_MIDI_CH_BASE + (ch - 1), lbl);
     }
-    AppendMenuW(hMidi, MF_POPUP, reinterpret_cast<UINT_PTR>(app.hMidiDevMenu), L"MIDI &Input Port");
+    AppendMenuW(hMidi, MF_POPUP, reinterpret_cast<UINT_PTR>(app.hMidiDevMenu), L"MIDI &Input Ports");
+    AppendMenuW(hMidi, MF_POPUP, reinterpret_cast<UINT_PTR>(hMidiPresets),     L"Controller &Preset (Akai / Roland / Novation / NI / Arturia / Korg)");
     AppendMenuW(hMidi, MF_POPUP, reinterpret_cast<UINT_PTR>(hMidiCh),          L"MIDI Receive &Channel");
+    AppendMenuW(hMidi, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hMidi, MF_STRING, IDM_MIDI_LEARN_NEXT,   L"MIDI &Learn (Click any SP-303 Control -> Move Controller)");
+    AppendMenuW(hMidi, MF_STRING, IDM_MIDI_LEARN_CANCEL, L"Cancel MIDI Learn");
+    AppendMenuW(hMidi, MF_STRING, IDM_MIDI_LEARN_CLEAR,  L"Clear Custom MIDI Learn Bindings");
     AppendMenuW(hMidi, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMidi, MF_STRING, IDM_MIDI_SYNC_AUTO,  L"Sync: Auto (Aut — Clock + Start/Stop)");
     AppendMenuW(hMidi, MF_STRING, IDM_MIDI_SYNC_TEMPO, L"Sync: Tempo Only (tMP)");
     AppendMenuW(hMidi, MF_STRING, IDM_MIDI_SYNC_OFF,   L"Sync: Off (oFF)");
-    AppendMenuW(hMidi, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMidi, MF_STRING, IDM_MIDI_RHYTHM_MAP, L"Rhythm Sound Module Note Map (95-127)");
+    AppendMenuW(hMidi, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hMidi, MF_STRING, IDM_MIDI_REFRESH,    L"&Refresh MIDI Devices");
     AppendMenuW(hBar, MF_POPUP, reinterpret_cast<UINT_PTR>(hMidi), L"&MIDI");
 
-    HMENU hPower = CreatePopupMenu();
-    AppendMenuW(hPower, MF_STRING, IDM_POWER_TOGGLE, L"&Power Switch (ON / OFF)");
-    AppendMenuW(hBar, MF_POPUP, reinterpret_cast<UINT_PTR>(hPower), L"&Power");
+    HMENU hView = CreatePopupMenu();
+    AppendMenuW(hView, MF_STRING, IDM_VIEW_FULLSCREEN, L"&Fullscreen Mode\tF11");
+    AppendMenuW(hView, MF_STRING, IDM_POWER_TOGGLE,    L"&Power Switch (ON / OFF)");
+    AppendMenuW(hBar, MF_POPUP, reinterpret_cast<UINT_PTR>(hView), L"&View / Power");
 
     HMENU hHelp = CreatePopupMenu();
-    AppendMenuW(hHelp, MF_STRING, IDM_HELP_SHORTCUTS, L"&Controls & SP-303 Quick Guide");
+    AppendMenuW(hHelp, MF_STRING, IDM_HELP_SHORTCUTS, L"&Controls, ASIO, PC Recording & MIDI Guide");
     AppendMenuW(hHelp, MF_STRING, IDM_HELP_ABOUT,     L"&About Mr.Recko MR-303");
     AppendMenuW(hBar, MF_POPUP, reinterpret_cast<UINT_PTR>(hHelp), L"&Help");
 
@@ -458,39 +770,28 @@ int vkToControlId(WPARAM vk, bool shiftDown) {
     }
 }
 
-void getClientNormCoords(HWND hwnd, int mx, int my, float& nx, float& ny) {
-    RECT rc{};
-    GetClientRect(hwnd, &rc);
-    float cw = static_cast<float>(std::max<LONG>(1, rc.right - rc.left));
-    float ch = static_cast<float>(std::max<LONG>(1, rc.bottom - rc.top));
-    nx = static_cast<float>(mx) / cw;
-    ny = static_cast<float>(my) / ch;
-}
-
 void showShortcutsDialog(HWND hwnd) {
     const wchar_t* msg =
-        L"Mr.Recko MR-303 — BOSS SP-303 Dr. Sample Hardware Emulator\n\n"
-        L"MOUSE CONTROLS:\n"
-        L"• Left-click & hold Pads/Buttons (authentic Gate/Trigger/Hold)\n"
-        L"• Right-click modifier buttons (MFX, REMAIN, CANCEL, DEL, MARK, TAP TEMPO, HOLD)\n"
-        L"  to LATCH-HOLD them for effortless 1-handed SP-303 multi-button combos!\n"
-        L"• Drag knobs vertically or scroll Mouse Wheel to turn knobs (Double-click = 12 o'clock)\n"
-        L"• Drag & Drop WAV / AIFF / MP3 / FLAC files directly onto any Pad 1–8!\n"
-        L"• Right-click any Pad 1–8 to Load Audio, Export WAV, or Clear Pad\n"
-        L"• Click 'POWER ON' on top bezel to toggle power, scroll 'MIC LEVEL' wheel on bottom\n\n"
-        L"KEYBOARD SHORTCUTS:\n"
-        L"• Pads 1–8: Keys 1–8  (or Q,W,A,S,Z,X,C,V / Numpad 1–8)\n"
-        L"• HOLD: Space   |   EXT SOURCE: E   |   Banks A–D: F1–F4\n"
-        L"• PATTERN SELECT: P   |   CANCEL / PATTERN STOP: Esc / Backspace\n"
-        L"• REMAIN: Tab   |   TAP TEMPO / EFFECT GRAB: T   |   MARK: M\n"
-        L"• Quick FX: F (Filter+Drive), G (Vinyl Sim), H (Isolator), J (MFX)\n\n"
-        L"CLASSIC SP-303 COMBOS (All Implemented!):\n"
-        L"• Hold MFX + turn CTRL 3/MFX: Select MFX 1–21\n"
-        L"• Hold REMAIN + Pad: Route FX per pad  |  REMAIN + FX Button: FX on ALL 32 pads\n"
-        L"• Hold TAP TEMPO + FX Button: Momentary Effect Grab\n"
-        L"• PATTERN SELECT -> Pad 1: Play Factory Demo Groove! (CANCEL stops)\n"
-        L"• RESAMPLE -> Select Pad + FX -> REC -> Dest Pad -> REC -> Source Pad: Digital Resampling!";
-    MessageBoxW(hwnd, msg, L"Mr.Recko MR-303 — Controls & Quick Guide", MB_OK | MB_ICONINFORMATION);
+        L"Mr.Recko MR-303 — BOSS SP-303 Dr. Sample Standalone\n\n"
+        L"ASIO & PC SYSTEM AUDIO RECORDING:\n"
+        L"• Audio / ASIO -> ASIO Drivers: Odaberi bilo koji instalirani ASIO driver\n"
+        L"  (ASIO4ALL, Focusrite, Steinberg, FL Studio ASIO, Realtek, PreSonus, itd.)\n"
+        L"• Audio / ASIO -> Sampling Input: PC System Audio (WASAPI Loopback):\n"
+        L"  Snimaj direktno zvuk s računala (YouTube, Spotify, browser, DAW) na bilo koji pad!\n"
+        L"  Pritisni REC -> odaberi prazan pad -> pritisni REC za početak/kraj snimanja.\n"
+        L"• File -> Record Master Output to WAV (Ctrl+R): Snimi cijeli svoj beat/jam u .WAV!\n\n"
+        L"MIDI KONTROLERI (AKAI, ROLAND, NOVATION, MASCHINE, ARTURIA, KORG...):\n"
+        L"• Zadano su otvoreni SVI spojeni MIDI uređaji (Universal Omni mod).\n"
+        L"• MIDI -> Controller Preset: ugrađeni profili za Akai MPD/MPC/MPK, Roland SP-404,\n"
+        L"  Novation Launchpad/Launchkey, NI Maschine, Arturia, Korg i SP-303.\n"
+        L"• MIDI LEARN: Desni klik na bilo koji potenciometar ili pad -> MIDI Learn,\n"
+        L"  ili MIDI -> MIDI Learn -> klikni bilo koju tipku/pad/potenciometar i pomakni kontroler!\n\n"
+        L"KONTROLE MIŠEM I TIPKOVNICOM:\n"
+        L"• F11: Puni zaslon (uvijek točan 1:1 omjer stranica bez razvlačenja!)\n"
+        L"• Desni klik na MFX/REMAIN/CANCEL/DEL/MARK/TAP/HOLD: zaključava držanje (latch)\n"
+        L"• Drag & Drop .WAV/.AIFF/.MP3/.FLAC izravno na bilo koji pad 1–8\n"
+        L"• Tipkovnica: 1–8 (Padovi), Space (HOLD), E (EXT SOURCE), F1–F4 (Banke A–D), P (PATTERN)";
+    MessageBoxW(hwnd, msg, L"Mr.Recko MR-303 — Controls, ASIO & MIDI Guide", MB_OK | MB_ICONINFORMATION);
 }
 
 LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -499,7 +800,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     switch (msg) {
         case WM_ERASEBKGND:
-            return 1; // Flicker-free custom paint
+            return 1;
+
+        case WM_APP + 1:
+            updateWindowTitle(*app);
+            return 0;
 
         case WM_TIMER:
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -508,10 +813,27 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC hdc = BeginPaint(hwnd, &ps);
-            RECT rc{};
-            GetClientRect(hwnd, &rc);
-            int cw = std::max<int>(1, rc.right - rc.left);
-            int ch = std::max<int>(1, rc.bottom - rc.top);
+            RECT clientRc{};
+            GetClientRect(hwnd, &clientRc);
+            RECT dst = calcSamplerRect(hwnd, app->renderer.width(), app->renderer.height());
+
+            // Paint sleek dark matte studio pillarbox/letterbox margins around the exact-aspect SP-303!
+            if (dst.left > clientRc.left) {
+                RECT leftM{clientRc.left, clientRc.top, dst.left, clientRc.bottom};
+                FillRect(hdc, &leftM, app->bgBrush);
+            }
+            if (dst.right < clientRc.right) {
+                RECT rightM{dst.right, clientRc.top, clientRc.right, clientRc.bottom};
+                FillRect(hdc, &rightM, app->bgBrush);
+            }
+            if (dst.top > clientRc.top) {
+                RECT topM{clientRc.left, clientRc.top, clientRc.right, dst.top};
+                FillRect(hdc, &topM, app->bgBrush);
+            }
+            if (dst.bottom < clientRc.bottom) {
+                RECT botM{clientRc.left, dst.bottom, clientRc.right, clientRc.bottom};
+                FillRect(hdc, &botM, app->bgBrush);
+            }
 
             std::array<bool, mr303::ui::kControlCount> pressed{};
             for (int i = 0; i < mr303::ui::kControlCount; ++i) {
@@ -522,7 +844,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             SetStretchBltMode(hdc, HALFTONE);
             SetBrushOrgEx(hdc, 0, 0, nullptr);
-            StretchDIBits(hdc, 0, 0, cw, ch,
+            StretchDIBits(hdc,
+                          dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
                           0, 0, app->renderer.width(), app->renderer.height(),
                           app->renderer.framebufferBGRA(), &app->dibInfo,
                           DIB_RGB_COLORS, SRCCOPY);
@@ -531,14 +854,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_SIZING: {
-            // Preserve exact BOSS SP-303 aspect ratio (840 : 1210) while resizing!
+            if (app->isFullscreen) return TRUE;
             auto* r = reinterpret_cast<RECT*>(lParam);
             RECT adj{0, 0, 0, 0};
             DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
             AdjustWindowRectEx(&adj, style, TRUE, static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE)));
             int ncW = adj.right - adj.left;
             int ncH = adj.bottom - adj.top;
-            double aspect = static_cast<double>(mr303::ui::kBaseWidth) / static_cast<double>(mr303::ui::kBaseHeight);
+            double aspect = static_cast<double>(app->renderer.width()) / static_cast<double>(app->renderer.height());
 
             int w = std::max(340, static_cast<int>((r->right - r->left) - ncW));
             int h = std::max(490, static_cast<int>((r->bottom - r->top) - ncH));
@@ -580,13 +903,22 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             float nx, ny;
             getClientNormCoords(hwnd, mx, my, nx, ny);
 
-            // Top bezel Power switch
+            // If MIDI Learn Next Click is armed, capture whichever knob or button/pad was clicked!
+            if (app->midiLearnArmNextClick) {
+                int kb = mr303::ui::SP303Renderer::hitTestKnob(nx, ny);
+                int cid = mr303::ui::SP303Renderer::hitTestControl(nx, ny);
+                app->midiLearnArmNextClick = false;
+                if (kb >= 0) app->midiMapper.beginLearnKnob(kb);
+                else if (cid >= 0) app->midiMapper.beginLearnControl(cid);
+                updateWindowTitle(*app);
+                return 0;
+            }
+
             if (mr303::ui::SP303Renderer::hitTestPowerSwitch(nx, ny)) {
                 if (app->machine.isPoweredOn()) app->machine.powerOff();
                 else app->machine.powerOn(false);
                 return 0;
             }
-            // Bottom bezel MIC LEVEL wheel
             if (mr303::ui::SP303Renderer::hitTestMicWheel(nx, ny)) {
                 app->draggingMicWheel = true;
                 app->dragStartY = my;
@@ -606,7 +938,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             int cid = mr303::ui::SP303Renderer::hitTestControl(nx, ny);
             if (cid >= 0) {
-                // If user left-clicks a latched modifier, release its latch cleanly
                 if (app->latchedMod[cid]) {
                     app->latchedMod[cid] = false;
                     app->machine.onButtonUp(cid);
@@ -621,14 +952,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_LBUTTONUP: {
-            if (app->activeDragKnob >= 0) {
-                app->activeDragKnob = -1;
-                ReleaseCapture();
-            }
-            if (app->draggingMicWheel) {
-                app->draggingMicWheel = false;
-                ReleaseCapture();
-            }
+            if (app->activeDragKnob >= 0) { app->activeDragKnob = -1; ReleaseCapture(); }
+            if (app->draggingMicWheel)    { app->draggingMicWheel = false; ReleaseCapture(); }
             if (app->activeMouseControl >= 0) {
                 int cid = app->activeMouseControl;
                 app->activeMouseControl = -1;
@@ -645,10 +970,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             float nx, ny;
             getClientNormCoords(hwnd, mx, my, nx, ny);
             int kb = mr303::ui::SP303Renderer::hitTestKnob(nx, ny);
-            if (kb >= 0) {
-                // Double-click snaps knob cleanly to 12 o'clock center (0.5)!
-                app->machine.onKnobChanged(kb, 0.5f);
-            }
+            if (kb >= 0) app->machine.onKnobChanged(kb, 0.5f);
             return 0;
         }
 
@@ -657,9 +979,21 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             int my = static_cast<short>(HIWORD(lParam));
             float nx, ny;
             getClientNormCoords(hwnd, mx, my, nx, ny);
+
+            int kb = mr303::ui::SP303Renderer::hitTestKnob(nx, ny);
+            if (kb >= 0) {
+                app->contextKnobId = kb;
+                POINT pt{mx, my}; ClientToScreen(hwnd, &pt);
+                HMENU hPop = CreatePopupMenu();
+                AppendMenuW(hPop, MF_STRING, IDM_CTX_LEARN_KNOB, L"MIDI Learn This Knob...");
+                AppendMenuW(hPop, MF_STRING, IDM_CTX_RESET_KNOB, L"Reset Knob to 12 o'clock (50%)");
+                TrackPopupMenu(hPop, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
+                DestroyMenu(hPop);
+                return 0;
+            }
+
             int cid = mr303::ui::SP303Renderer::hitTestControl(nx, ny);
             if (cid >= 0 && isModifierControl(cid)) {
-                // Toggle 1-hand latch for hardware combo buttons (MFX, REMAIN, CANCEL, DEL, MARK, TAP, HOLD)!
                 app->latchedMod[cid] = !app->latchedMod[cid];
                 if (app->latchedMod[cid]) app->machine.onButtonDown(cid);
                 else app->machine.onButtonUp(cid);
@@ -668,13 +1002,13 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             int lp = padControlToLocal(cid);
             if (lp >= 0) {
                 app->contextPadLocal = lp;
-                POINT pt{mx, my};
-                ClientToScreen(hwnd, &pt);
+                POINT pt{mx, my}; ClientToScreen(hwnd, &pt);
                 HMENU hPop = CreatePopupMenu();
                 AppendMenuW(hPop, MF_STRING, IDM_CTX_LOAD_PAD,    L"Load Audio File (WAV/AIFF/MP3/FLAC)...");
                 AppendMenuW(hPop, MF_STRING, IDM_CTX_EXPORT_FULL, L"Export Pad as WAV (Full)...");
                 AppendMenuW(hPop, MF_STRING, IDM_CTX_EXPORT_TRIM, L"Export Pad as WAV (Trimmed Start/End)...");
                 AppendMenuW(hPop, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(hPop, MF_STRING, IDM_CTX_LEARN_PAD,   L"MIDI Learn This Pad...");
                 AppendMenuW(hPop, MF_STRING, IDM_CTX_CLEAR_PAD,   L"Clear Pad");
                 TrackPopupMenu(hPop, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
                 DestroyMenu(hPop);
@@ -724,11 +1058,19 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_KEYDOWN: {
-            if (lParam & (1 << 30)) return 0; // Ignore OS auto-repeat
+            if (lParam & (1 << 30)) return 0;
             bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (wParam == VK_F11) { toggleFullscreen(*app); rebuildDynamicMenus(*app); return 0; }
+            if (wParam == VK_ESCAPE && (app->midiLearnArmNextClick || app->midiMapper.isLearning())) {
+                app->midiLearnArmNextClick = false;
+                app->midiMapper.cancelLearn();
+                updateWindowTitle(*app);
+                return 0;
+            }
             if (ctrl && wParam == 'O') { SendMessageW(hwnd, WM_COMMAND, IDM_FILE_LOAD_PAD, 0); return 0; }
             if (ctrl && wParam == 'S') { SendMessageW(hwnd, WM_COMMAND, IDM_FILE_SAVE_STATE, 0); return 0; }
+            if (ctrl && wParam == 'R') { SendMessageW(hwnd, WM_COMMAND, IDM_FILE_RECORD_MASTER, 0); return 0; }
             int cid = vkToControlId(wParam, shift);
             if (cid >= 0 && !app->keyHeld[cid]) {
                 app->keyHeld[cid] = true;
@@ -762,8 +1104,18 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 wchar_t def[64]; swprintf(def, 64, L"SP303_%c%d.wav", L"ABCD"[cp / 8], (cp % 8) + 1);
                 std::string p = saveWavFileDialog(hwnd, def);
                 if (!p.empty()) app->machine.exportPadToWav(cp / 8, cp % 8, p, cmd == IDM_FILE_EXPORT_TRIM);
+            } else if (cmd == IDM_FILE_RECORD_MASTER) {
+                if (app->masterRecorder.isRecording()) {
+                    app->masterRecorder.stop();
+                } else {
+                    std::string p = saveWavFileDialog(hwnd, L"MR303_Session.wav", L"Record SP-303 Master Output to WAV");
+                    if (!p.empty()) app->masterRecorder.start(p, mr303::kSampleRate);
+                }
+                rebuildDynamicMenus(*app);
+                updateWindowTitle(*app);
             } else if (cmd == IDM_FILE_SAVE_STATE) {
                 app->machine.saveStateToDir(app->dataDir);
+                app->midiMapper.saveToFile(app->midiMapPath);
             } else if (cmd == IDM_FILE_LOAD_STATE) {
                 app->machine.loadStateFromDir(app->dataDir);
             } else if (cmd == IDM_FILE_RESET_FACTORY) {
@@ -773,26 +1125,99 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             } else if (cmd == IDM_FILE_EXIT) {
                 DestroyWindow(hwnd);
+            } else if (cmd == IDM_VIEW_FULLSCREEN) {
+                toggleFullscreen(*app);
+                rebuildDynamicMenus(*app);
+            } else if (cmd == IDM_POWER_TOGGLE) {
+                if (app->machine.isPoweredOn()) app->machine.powerOff();
+                else app->machine.powerOn(false);
             } else if (cmd == IDM_CARD_INSERT) {
-                app->machine.setCardInserted(!app->machine.isCardInserted());
-                rebuildDynamicMenus(*app);
+                app->machine.setCardInserted(!app->machine.isCardInserted()); rebuildDynamicMenus(*app);
             } else if (cmd == IDM_CARD_PROTECT) {
-                app->machine.setCardWriteProtect(!app->machine.isCardWriteProtect());
-                rebuildDynamicMenus(*app);
+                app->machine.setCardWriteProtect(!app->machine.isCardWriteProtect()); rebuildDynamicMenus(*app);
             } else if (cmd == IDM_INT_PROTECT) {
-                app->machine.setInternalProtect(!app->machine.isInternalProtect());
-                rebuildDynamicMenus(*app);
+                app->machine.setInternalProtect(!app->machine.isInternalProtect()); rebuildDynamicMenus(*app);
             } else if (cmd == IDM_UNLIMITED_MEM) {
-                app->machine.setUnlimitedMemory(!app->machine.isUnlimitedMemory());
-                rebuildDynamicMenus(*app);
+                app->machine.setUnlimitedMemory(!app->machine.isUnlimitedMemory()); rebuildDynamicMenus(*app);
             } else if (cmd >= IDM_CARD_IMPORT_A && cmd <= IDM_CARD_IMPORT_D) {
                 app->machine.importCardFolderWavs(static_cast<int>(cmd - IDM_CARD_IMPORT_A));
             } else if (cmd == IDM_CARD_OPEN_DIR) {
                 std::wstring wdir = utf8ToWide(app->smartMediaDir);
                 ShellExecuteW(hwnd, L"open", wdir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            } else if (cmd == IDM_POWER_TOGGLE) {
-                if (app->machine.isPoweredOn()) app->machine.powerOff();
-                else app->machine.powerOn(false);
+            } else if (cmd == IDM_AUDIO_USE_WASAPI) {
+                app->backendMode = AudioBackendMode::Wasapi;
+                app->selectedAsioIdx = -1;
+                startAudioEngine(*app);
+                rebuildDynamicMenus(*app);
+            } else if (cmd == IDM_AUDIO_ASIO_PANEL) {
+                app->asioHost.openControlPanel();
+            } else if (cmd == IDM_AUDIO_SRC_MIC) {
+                app->captureSource = CaptureSourceMode::MicOrLineIn;
+                startAudioEngine(*app);
+                rebuildDynamicMenus(*app);
+            } else if (cmd == IDM_AUDIO_SRC_PC_LOOPBACK) {
+                app->captureSource = CaptureSourceMode::PcSystemAudio;
+                startAudioEngine(*app);
+                rebuildDynamicMenus(*app);
+            } else if (cmd == IDM_AUDIO_REFRESH_DEVS) {
+                startAudioEngine(*app);
+                rebuildDynamicMenus(*app);
+            } else if (cmd >= IDM_ASIO_DRV_BASE && cmd < IDM_ASIO_DRV_BASE + 48) {
+                app->backendMode = AudioBackendMode::Asio;
+                app->selectedAsioIdx = static_cast<int>(cmd - IDM_ASIO_DRV_BASE);
+                std::string err;
+                if (!startAudioEngine(*app, &err) || app->backendMode != AudioBackendMode::Asio) {
+                    std::wstring msgW = L"Could not start ASIO driver:\n" + utf8ToWide(err) + L"\n\nSwitched back to WASAPI.";
+                    MessageBoxW(hwnd, msgW.c_str(), L"Mr.Recko MR-303 ASIO", MB_OK | MB_ICONWARNING);
+                }
+                rebuildDynamicMenus(*app);
+            } else if (cmd >= IDM_AUDIO_OUT_BASE && cmd < IDM_AUDIO_OUT_BASE + 80) {
+                app->backendMode = AudioBackendMode::Wasapi;
+                app->selectedAsioIdx = -1;
+                app->selectedOutIdx = static_cast<int>(cmd - IDM_AUDIO_OUT_BASE) - 1;
+                startAudioEngine(*app);
+                rebuildDynamicMenus(*app);
+            } else if (cmd >= IDM_AUDIO_IN_BASE && cmd < IDM_AUDIO_IN_BASE + 80) {
+                app->captureSource = CaptureSourceMode::MicOrLineIn;
+                app->selectedInIdx = static_cast<int>(cmd - IDM_AUDIO_IN_BASE) - 1;
+                startAudioEngine(*app);
+                rebuildDynamicMenus(*app);
+            } else if (cmd == IDM_MIDI_ALL_DEVS) {
+                openMidiDevices(*app, -2); rebuildDynamicMenus(*app);
+            } else if (cmd == IDM_MIDI_NONE_DEV) {
+                openMidiDevices(*app, -1); rebuildDynamicMenus(*app);
+            } else if (cmd == IDM_MIDI_REFRESH) {
+                openMidiDevices(*app, app->selectedMidiMode); rebuildDynamicMenus(*app);
+            } else if (cmd >= IDM_MIDI_DEV_BASE && cmd < IDM_MIDI_DEV_BASE + 80) {
+                openMidiDevices(*app, static_cast<int>(cmd - IDM_MIDI_DEV_BASE)); rebuildDynamicMenus(*app);
+            } else if (cmd >= IDM_MIDI_PRESET_BASE && cmd < IDM_MIDI_PRESET_BASE + 16) {
+                auto pr = static_cast<mr303::MidiControllerPreset>(cmd - IDM_MIDI_PRESET_BASE);
+                app->midiMapper.setPreset(pr);
+                if (pr == mr303::MidiControllerPreset::BossSp303Rhythm) {
+                    app->machine.setMidiChannel(10);
+                    app->machine.setRhythmModuleMap(true);
+                } else if (pr == mr303::MidiControllerPreset::BossSp303Standard) {
+                    app->machine.setRhythmModuleMap(false);
+                }
+                app->midiMapper.saveToFile(app->midiMapPath);
+                rebuildDynamicMenus(*app);
+            } else if (cmd == IDM_MIDI_OMNI_CH) {
+                app->midiMapper.setOmniChannel(!app->midiMapper.omniChannel());
+                app->midiMapper.saveToFile(app->midiMapPath);
+                rebuildDynamicMenus(*app);
+            } else if (cmd == IDM_MIDI_LEARN_NEXT) {
+                app->midiMapper.cancelLearn();
+                app->midiLearnArmNextClick = true;
+                updateWindowTitle(*app);
+            } else if (cmd == IDM_MIDI_LEARN_CANCEL) {
+                app->midiLearnArmNextClick = false;
+                app->midiMapper.cancelLearn();
+                updateWindowTitle(*app);
+            } else if (cmd == IDM_MIDI_LEARN_CLEAR) {
+                app->midiLearnArmNextClick = false;
+                app->midiMapper.clearCustomLearn();
+                app->midiMapper.saveToFile(app->midiMapPath);
+                updateWindowTitle(*app);
             } else if (cmd == IDM_MIDI_SYNC_AUTO) {
                 app->machine.setMidiSyncMode(mr303::MidiSyncMode::Auto); rebuildDynamicMenus(*app);
             } else if (cmd == IDM_MIDI_SYNC_TEMPO) {
@@ -802,18 +1227,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             } else if (cmd == IDM_MIDI_RHYTHM_MAP) {
                 app->machine.setRhythmModuleMap(!app->machine.rhythmModuleMap()); rebuildDynamicMenus(*app);
             } else if (cmd >= IDM_MIDI_CH_BASE && cmd < IDM_MIDI_CH_BASE + 16) {
+                app->midiMapper.setOmniChannel(false);
                 app->machine.setMidiChannel(static_cast<int>(cmd - IDM_MIDI_CH_BASE) + 1);
-                rebuildDynamicMenus(*app);
-            } else if (cmd >= IDM_AUDIO_OUT_BASE && cmd < IDM_AUDIO_OUT_BASE + 80) {
-                app->selectedOutIdx = static_cast<int>(cmd - IDM_AUDIO_OUT_BASE) - 1;
-                startAudioDevice(*app);
-                rebuildDynamicMenus(*app);
-            } else if (cmd >= IDM_AUDIO_IN_BASE && cmd < IDM_AUDIO_IN_BASE + 80) {
-                app->selectedInIdx = static_cast<int>(cmd - IDM_AUDIO_IN_BASE) - 1;
-                startAudioDevice(*app);
-                rebuildDynamicMenus(*app);
-            } else if (cmd >= IDM_MIDI_DEV_BASE && cmd < IDM_MIDI_DEV_BASE + 80) {
-                openMidiDevice(*app, static_cast<int>(cmd - IDM_MIDI_DEV_BASE) - 1);
                 rebuildDynamicMenus(*app);
             } else if (cmd == IDM_CTX_LOAD_PAD) {
                 std::string p = openAudioFileDialog(hwnd);
@@ -822,31 +1237,41 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 wchar_t def[64]; swprintf(def, 64, L"SP303_%c%d.wav", L"ABCD"[snap.activeBank], app->contextPadLocal + 1);
                 std::string p = saveWavFileDialog(hwnd, def);
                 if (!p.empty()) app->machine.exportPadToWav(snap.activeBank, app->contextPadLocal, p, cmd == IDM_CTX_EXPORT_TRIM);
+            } else if (cmd == IDM_CTX_LEARN_PAD) {
+                int pid = (app->contextPadLocal < 4) ? (mr303::ui::PAD_1 + app->contextPadLocal)
+                                                     : (mr303::ui::PAD_5 + app->contextPadLocal - 4);
+                app->midiMapper.beginLearnControl(pid);
+                updateWindowTitle(*app);
             } else if (cmd == IDM_CTX_CLEAR_PAD) {
-                // Quick clear via SP-303 DEL sequence
-                app->machine.onButtonDown(mr303::ui::BTN_DEL);
-                app->machine.onButtonUp(mr303::ui::BTN_DEL);
+                app->machine.onButtonDown(mr303::ui::BTN_DEL); app->machine.onButtonUp(mr303::ui::BTN_DEL);
                 int pid = (app->contextPadLocal < 4) ? (mr303::ui::PAD_1 + app->contextPadLocal)
                                                      : (mr303::ui::PAD_5 + app->contextPadLocal - 4);
                 app->machine.onButtonDown(pid); app->machine.onButtonUp(pid);
                 app->machine.onButtonDown(mr303::ui::BTN_DEL); app->machine.onButtonUp(mr303::ui::BTN_DEL);
+            } else if (cmd == IDM_CTX_LEARN_KNOB) {
+                app->midiMapper.beginLearnKnob(app->contextKnobId);
+                updateWindowTitle(*app);
+            } else if (cmd == IDM_CTX_RESET_KNOB) {
+                app->machine.onKnobChanged(app->contextKnobId, 0.5f);
             } else if (cmd == IDM_HELP_SHORTCUTS) {
                 showShortcutsDialog(hwnd);
             } else if (cmd == IDM_HELP_ABOUT) {
                 MessageBoxW(hwnd,
-                    L"Mr.Recko MR-303 (v1.0)\n"
+                    L"Mr.Recko MR-303 (v1.1)\n"
                     L"Hardware-Accurate BOSS SP-303 Dr. Sample Standalone Emulator for Windows 11\n\n"
-                    L"• 1:1 3D Blender Cycles Photorealistic Chassis, Knobs & Translucent Pads\n"
-                    L"• All 26 Hardware DSP Effects (including authentic SP-303 Vinyl Sim)\n"
-                    L"• 8-Voice Polyphony, Standard/Long/Lo-Fi Grades, Real-Time Time Modify\n"
-                    L"• 96 PPQN Pattern Sequencer, Digital Resampling, Virtual 64MB SmartMedia & MIDI",
+                    L"• 1:1 3D Blender Cycles Photorealistic UI (1000x1440, Aspect-Locked Fullscreen)\n"
+                    L"• Native ASIO 2.x (All Drivers) + WASAPI Duplex + PC System Audio Loopback Capture\n"
+                    L"• Universal MIDI Controller Support (Akai, Roland, Novation, NI, Arturia, Korg) + MIDI Learn\n"
+                    L"• All 26 Hardware DSP Effects, 8-Voice Polyphony, Pattern Sequencer & Master WAV Recorder",
                     L"About Mr.Recko MR-303", MB_OK | MB_ICONINFORMATION);
             }
             return 0;
         }
 
         case WM_DESTROY:
+            app->masterRecorder.stop();
             app->machine.saveStateToDir(app->dataDir);
+            app->midiMapper.saveToFile(app->midiMapPath);
             PostQuitMessage(0);
             return 0;
     }
@@ -860,29 +1285,27 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
 
     AppState app;
     g_app = &app;
+    app.bgBrush = CreateSolidBrush(RGB(16, 16, 19));
 
-    // Setup persistent local data + SmartMedia card folders next to the .exe
     std::string exeDir = getExeDirUtf8();
     app.dataDir = exeDir + "\\mr303_data";
     app.smartMediaDir = exeDir + "\\smartmedia";
+    app.midiMapPath = app.dataDir + "\\mr303_midi_map.ini";
     app.machine.setSmartMediaDir(app.smartMediaDir);
-    app.machine.loadStateFromDir(app.dataDir); // Restores saved banks if present, else Factory Bank A!
+    app.machine.loadStateFromDir(app.dataDir);
+    app.midiMapper.loadFromFile(app.midiMapPath);
 
     if (!loadEmbeddedAssets(app)) {
         MessageBoxW(nullptr, L"Failed to load SP-303 Blender visual assets.", L"Mr.Recko MR-303", MB_OK | MB_ICONERROR);
         return 1;
     }
 
-    // Prepare top-down 32-bit BGRA DIB header
     app.dibInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     app.dibInfo.bmiHeader.biWidth = app.renderer.width();
-    app.dibInfo.bmiHeader.biHeight = -app.renderer.height(); // Top-down!
+    app.dibInfo.bmiHeader.biHeight = -app.renderer.height();
     app.dibInfo.bmiHeader.biPlanes = 1;
     app.dibInfo.bmiHeader.biBitCount = 32;
     app.dibInfo.bmiHeader.biCompression = BI_RGB;
-
-    // Start low-latency WASAPI audio
-    startAudioDevice(app);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -890,16 +1313,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     wc.lpfnWndProc = wndProc;
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+    wc.hbrBackground = app.bgBrush;
     wc.lpszClassName = L"MrReckoMR303Window";
     RegisterClassExW(&wc);
 
-    // Choose crisp default desktop window size (~82% of work-area height, exact SP-303 aspect)
     RECT workArea{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
-    int maxH = std::max<int>(640, static_cast<int>((workArea.bottom - workArea.top) * 0.84));
-    int clientH = std::min(920, maxH);
-    int clientW = static_cast<int>(std::round(clientH * static_cast<double>(mr303::ui::kBaseWidth) / mr303::ui::kBaseHeight));
+    int maxH = std::max<int>(640, static_cast<int>((workArea.bottom - workArea.top) * 0.86));
+    int clientH = std::min(960, maxH);
+    int clientW = static_cast<int>(std::round(clientH * static_cast<double>(app.renderer.width()) / app.renderer.height()));
 
     DWORD style = WS_OVERLAPPEDWINDOW;
     RECT winRect{0, 0, clientW, clientH};
@@ -913,14 +1335,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
         nullptr, createMainMenu(app), hInst, nullptr);
     app.hwnd = hwnd;
 
-    // Enable native Windows 11 Dark Title Bar
     BOOL darkMode = TRUE;
     DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &darkMode, sizeof(darkMode));
 
+    // Start WASAPI audio & auto-connect ALL MIDI controllers!
+    startAudioEngine(app);
+    openMidiDevices(app, -2); // All connected MIDI devices active out of the box!
+    rebuildDynamicMenus(app);
+    updateWindowTitle(app);
+
     ShowWindow(hwnd, nCmdShow);
     UpdateWindow(hwnd);
-
-    // 60 FPS hardware LED & 7-segment refresh timer
     SetTimer(hwnd, 1, 16, nullptr);
 
     MSG msg{};
@@ -930,8 +1355,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     }
 
     KillTimer(hwnd, 1);
-    openMidiDevice(app, -1);
-    if (app.audioDevInit) ma_device_uninit(&app.audioDev);
+    closeAllMidiDevices(app);
+    stopAllAudio(app);
     if (app.maCtxInit) ma_context_uninit(&app.maCtx);
+    if (app.bgBrush) DeleteObject(app.bgBrush);
     return 0;
 }

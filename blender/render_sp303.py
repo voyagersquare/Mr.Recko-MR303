@@ -178,13 +178,15 @@ def build_chassis_and_faceplate():
     mat_dark.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.65
     rim.data.materials.append(mat_dark)
 
-    # 3. Brushed Aluminum Faceplate
+    # 3. Brushed Aluminum Faceplate + Semi-Gloss Black Polycarbonate Upper Overlay
     plate = create_rounded_box("Faceplate_Metal", 0.062, 0.044, 0.931, 0.896, 0.0, 0.010, bevel_w=0.005, segments=3, uv_full_canvas=True)
     mat_p = bpy.data.materials.new("Mat_Faceplate")
     mat_p.use_nodes = True
     nt = mat_p.node_tree
     bsdf = nt.nodes["Principled BSDF"]
-    bsdf.inputs["Specular IOR Level"].default_value = 0.45
+    bsdf.inputs["Specular IOR Level"].default_value = 0.58
+    bsdf.inputs["Coat Weight"].default_value = 0.32
+    bsdf.inputs["Coat Roughness"].default_value = 0.22
 
     t_alb = nt.nodes.new("ShaderNodeTexImage")
     t_alb.image = load_image(os.path.join(TEX_DIR, "faceplate_albedo.png"), 'sRGB')
@@ -197,6 +199,18 @@ def build_chassis_and_faceplate():
     nt.links.new(t_rgh.outputs["Color"], bsdf.inputs["Roughness"])
     nt.links.new(t_met.outputs["Color"], bsdf.inputs["Metallic"])
     plate.data.materials.append(mat_p)
+
+    # Subtle glossy plastic specular highlight card off to upper-left so black polycarbonate catches a realistic soft sheen!
+    ld_pl = bpy.data.lights.new("PlasticSheen", type='AREA')
+    ld_pl.shape = 'RECTANGLE'
+    ld_pl.size = 1.15
+    ld_pl.size_y = 0.42
+    ld_pl.energy = 16.0
+    ld_pl.color = (0.94, 0.96, 1.0)
+    lo_pl = bpy.data.objects.new("PlasticSheen", ld_pl)
+    bpy.context.collection.objects.link(lo_pl)
+    lo_pl.location = (-0.25, 0.85, 1.95)
+    lo_pl.rotation_euler = (math.radians(-16.0), math.radians(-10.0), math.radians(-12.0))
 
     # 4. Top RCA LINE IN / OUT Connectors peeking out from top rear edge
     mat_chrome = bpy.data.materials.new("Mat_Chrome")
@@ -219,7 +233,7 @@ def build_chassis_and_faceplate():
     wheel = create_rounded_box("MicLevel_Wheel", 0.714, 0.950, 0.742, 0.972, -0.16, -0.02, bevel_w=0.004, segments=2)
     wheel.data.materials.append(mat_dark)
 
-    # 6. Recessed 7-Segment Display Window (deep ruby-black acrylic without white specular glare!)
+    # 6. Recessed 7-Segment Display Window (deep anti-glare ruby-black acrylic — minimal reflection!)
     d = DISPLAY_RECT
     disp_bezel = create_rounded_box("Display_Bezel", d["x0"]-0.004, d["y0"]-0.003, d["x1"]+0.004, d["y1"]+0.003, 0.006, 0.013, bevel_w=0.002, segments=2)
     disp_bezel.data.materials.append(mat_dark)
@@ -228,9 +242,10 @@ def build_chassis_and_faceplate():
     mat_disp = bpy.data.materials.new("Mat_DisplayAcrylic")
     mat_disp.use_nodes = True
     bd = mat_disp.node_tree.nodes["Principled BSDF"]
-    bd.inputs["Base Color"].default_value = (0.018, 0.004, 0.005, 1.0)
-    bd.inputs["Roughness"].default_value = 0.28
-    bd.inputs["Specular IOR Level"].default_value = 0.12
+    bd.inputs["Base Color"].default_value = (0.009, 0.0015, 0.002, 1.0)
+    bd.inputs["Roughness"].default_value = 0.52
+    bd.inputs["Specular IOR Level"].default_value = 0.025
+    bd.inputs["Coat Weight"].default_value = 0.0
     disp_glass.data.materials.append(mat_disp)
 
     return mat_dark
