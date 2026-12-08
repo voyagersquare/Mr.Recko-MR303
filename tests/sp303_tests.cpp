@@ -451,9 +451,11 @@ int main() {
         srcProj.onButtonDown(ui::BTN_VINYL_SIM); srcProj.onButtonUp(ui::BTN_VINYL_SIM);
         srcProj.onKnobChanged(ui::KNOB_CTRL1, 0.77f);
 
-        std::string projFile = (tmpDir / "moj_projekt_ćčžšđ.mr303").string();
+        fs::path projFsPath = tmpDir / std::u8string(u8"moj_projekt_\u0107\u010D\u017E\u0161\u0111.mr303");
+        auto projU8 = projFsPath.u8string();
+        std::string projFile(reinterpret_cast<const char*>(projU8.data()), projU8.size());
         check(srcProj.saveProjectToFile(projFile), "saveProjectToFile writes portable .mr303 project with UTF-8 filename");
-        check(fs::exists(projFile) && fs::file_size(projFile) > 1000, "Saved .mr303 project file exists and is non-empty");
+        check(fs::exists(projFsPath) && fs::file_size(projFsPath) > 1000, "Saved .mr303 project file exists and is non-empty");
 
         SP303Machine dstProj;
         dstProj.powerOn(true);
@@ -468,7 +470,7 @@ int main() {
         auto uiSnap = dstProj.getUiSnapshot();
         check(uiSnap.activeEffect == EffectType::VinylSim && std::fabs(uiSnap.knobValues[ui::KNOB_CTRL1] - 0.77f) < 0.01f,
               "Opened .mr303 project preserves active FX and knob values");
-        fs::remove(projFile);
+        fs::remove(projFsPath);
     }
 
     std::cout << "\nALL RECKO MR. MR303 DSP, SYNC, TEMPO, MARK, AUDITION, SONG ARRANGER, PROJECTS & UI TESTS PASSED!\n";
