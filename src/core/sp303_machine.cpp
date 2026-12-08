@@ -10,12 +10,34 @@ extern "C" {
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace fs = std::filesystem;
 
 namespace mr303 {
 
 namespace {
+#ifdef _WIN32
+fs::path utf8ToFsPath(const std::string& utf8) {
+    if (utf8.empty()) return {};
+    int sz = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
+    std::wstring ws(sz > 0 ? sz - 1 : 0, L'\0');
+    if (sz > 1) MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, ws.data(), sz);
+    return fs::path(ws);
+}
+#else
+fs::path utf8ToFsPath(const std::string& utf8) {
+    return fs::path(utf8);
+}
+#endif
 constexpr float kTwoPi = 6.28318530717958647692f;
 
 // Exact SP-303 Pattern BPM knob discretization (manual p. 43 & 45):
@@ -2442,14 +2464,18 @@ bool SP303Machine::importCardFolderWavs(int destBank0to3) {
     return any;
 }
 
-bool SP303Machine::saveStateToDir(const std::string& dirPath) {
+bool SP303Machine::saveProjectToFile(const std::string& filePath) {
     std::lock_guard<std::mutex> lock(mutex_);
-    std::error_code ec;
-    fs::create_directories(dirPath, ec);
-    std::ofstream f(fs::path(dirPath) / "mr303_state.bin", std::ios::binary);
+    fs::path fp = utf8ToFsPath(filePath);
+    if (fp.has_parent_path()) {
+        std::error_code ec;
+        fs::create_directories(fp.parent_path(), ec);
+    }
+    std::ofstream f(fp, std::ios::binary);
     if (!f) return false;
+
     const uint32_t magic = 0x3330334Du; // "M303"
-    const uint32_t ver = 1;
+    const uint32_t ver = 2;
     f.write(reinterpret_cast<const char*>(&magic), 4);
     f.write(reinterpret_cast<const char*>(&ver), 4);
     f.write(reinterpret_cast<const char*>(&patternBpm_), sizeof(float));
@@ -2472,6 +2498,7 @@ bool SP303Machine::saveStateToDir(const std::string& dirPath) {
         f.write(reinterpret_cast<const char*>(&s.endFrame), sizeof(int));
         f.write(reinterpret_cast<const char*>(&s.originalBpm), sizeof(float));
         f.write(reinterpret_cast<const char*>(&s.timeModifyMode), sizeof(int));
+        f.write(reinterpret_cast<const char*>(&s.fxAssign), sizeof(bool));
         uint32_t nL = static_cast<uint32_t>(s.left.size());
         uint32_t nR = static_cast<uint32_t>(s.right.size());
         f.write(reinterpret_cast<const char*>(&nL), 4);
@@ -2487,28 +2514,36 @@ bool SP303Machine::saveStateToDir(const std::string& dirPath) {
         f.write(reinterpret_cast<const char*>(&nE), 4);
         if (nE) f.write(reinterpret_cast<const char*>(p.events.data()), nE * sizeof(PatternEvent));
     }
-    // Also persist 256-step Song Arranger cleanly
-    {
-        std::ofstream sf(fs::path(dirPath) / "mr303_song.dat", std::ios::binary);
-        if (sf) {
-            const uint32_t smagic = 0x534F4E47u; // "SONG"
-            sf.write(reinterpret_cast<const char*>(&smagic), 4);
-            sf.write(reinterpret_cast<const char*>(&songLoop_), sizeof(bool));
-            sf.write(reinterpret_cast<const char*>(songSteps_.data()), kSongMaxSteps);
-        }
+    // v2 extension: 256-step Song Arranger + active FX & knobs!
+    f.write(reinterpret_cast<const char*>(&songLoop_), sizeof(bool));
+    f.write(reinterpret_cast<const char*>(songSteps_.data()), kSongMaxSteps);
+    f.write(reinterpret_cast<const char*>(&activeEffect_), sizeof(EffectType));
+    f.write(reinterpret_cast<const char*>(&selectedMfx_), sizeof(int));
+    f.write(reinterpret_cast<const char*>(&fxAllPads_), sizeof(bool));
+    f.write(reinterpret_cast<const char*>(knobs_.data()), knobs_.size() * sizeof(float));
+    for (const auto& fk : fxKnobStore_) {
+        f.write(reinterpret_cast<const char*>(fk.data()), fk.size() * sizeof(float));
     }
+    if (f.good()) showTempDisplay("SAV", 1.0);
     return f.good();
 }
 
-bool SP303Machine::loadStateFromDir(const std::string& dirPath) {
+bool SP303Machine::loadProjectFromFile(const std::string& filePath) {
     std::lock_guard<std::mutex> lock(mutex_);
-    std::ifstream f(fs::path(dirPath) / "mr303_state.bin", std::ios::binary);
+    std::ifstream f(utf8ToFsPath(filePath), std::ios::binary);
     if (!f) return false;
     uint32_t magic = 0, ver = 0;
     f.read(reinterpret_cast<char*>(&magic), 4);
     f.read(reinterpret_cast<char*>(&ver), 4);
-    if (magic != 0x3330334Du || ver != 1) return false;
+    if (magic != 0x3330334Du || (ver != 1 && ver != 2)) return false;
+
     voices_.stopAll();
+    patternPlaying_ = false;
+    playingPatternIdx_ = -1;
+    songPlaying_ = false;
+    songCurrentStep_ = -1;
+    songSteps_.fill(-1);
+
     f.read(reinterpret_cast<char*>(&patternBpm_), sizeof(float));
     f.read(reinterpret_cast<char*>(&midiChannel_), sizeof(int));
     f.read(reinterpret_cast<char*>(&internalProtect_), sizeof(bool));
@@ -2530,6 +2565,9 @@ bool SP303Machine::loadStateFromDir(const std::string& dirPath) {
         f.read(reinterpret_cast<char*>(&s.endFrame), sizeof(int));
         f.read(reinterpret_cast<char*>(&s.originalBpm), sizeof(float));
         f.read(reinterpret_cast<char*>(&s.timeModifyMode), sizeof(int));
+        if (ver >= 2) {
+            f.read(reinterpret_cast<char*>(&s.fxAssign), sizeof(bool));
+        }
         uint32_t nL = 0, nR = 0;
         f.read(reinterpret_cast<char*>(&nL), 4);
         f.read(reinterpret_cast<char*>(&nR), 4);
@@ -2548,22 +2586,65 @@ bool SP303Machine::loadStateFromDir(const std::string& dirPath) {
         p.events.resize(nE);
         if (nE) f.read(reinterpret_cast<char*>(p.events.data()), nE * sizeof(PatternEvent));
     }
-    // Load 256-step Song Arranger if present
-    {
-        std::ifstream sf(fs::path(dirPath) / "mr303_song.dat", std::ios::binary);
-        if (sf) {
-            uint32_t smagic = 0;
-            sf.read(reinterpret_cast<char*>(&smagic), 4);
-            if (smagic == 0x534F4E47u) {
-                sf.read(reinterpret_cast<char*>(&songLoop_), sizeof(bool));
-                sf.read(reinterpret_cast<char*>(songSteps_.data()), kSongMaxSteps);
-                for (auto& v : songSteps_) {
-                    if (v < -1 || v >= kTotalPads) v = -1;
+    if (ver >= 2) {
+        f.read(reinterpret_cast<char*>(&songLoop_), sizeof(bool));
+        f.read(reinterpret_cast<char*>(songSteps_.data()), kSongMaxSteps);
+        for (auto& v : songSteps_) {
+            if (v < -1 || v >= kTotalPads) v = -1;
+        }
+        f.read(reinterpret_cast<char*>(&activeEffect_), sizeof(EffectType));
+        f.read(reinterpret_cast<char*>(&selectedMfx_), sizeof(int));
+        f.read(reinterpret_cast<char*>(&fxAllPads_), sizeof(bool));
+        f.read(reinterpret_cast<char*>(knobs_.data()), knobs_.size() * sizeof(float));
+        for (auto& fk : fxKnobStore_) {
+            f.read(reinterpret_cast<char*>(fk.data()), fk.size() * sizeof(float));
+        }
+        fx_.setEffect(activeEffect_);
+        if (activeEffect_ != EffectType::None) {
+            auto& k = fxKnobStore_[static_cast<int>(activeEffect_)];
+            fx_.setKnobs(k[0], k[1], k[2]);
+        }
+    }
+    if (f.good()) {
+        patternBpm_ = std::clamp(patternBpm_, 40.0f, 200.0f);
+        activeSampleBank_ = 0;
+        activePatternBank_ = 0;
+        currentPad_ = 0;
+        mode_ = MachineMode::Normal;
+        showTempDisplay("Ld ", 1.0);
+    }
+    return f.good();
+}
+
+bool SP303Machine::saveStateToDir(const std::string& dirPath) {
+    fs::path p = utf8ToFsPath(dirPath) / "mr303_state.bin";
+    return saveProjectToFile(p.string());
+}
+
+bool SP303Machine::loadStateFromDir(const std::string& dirPath) {
+    fs::path p = utf8ToFsPath(dirPath) / "mr303_state.bin";
+    bool ok = loadProjectFromFile(p.string());
+    if (ok) {
+        // Legacy v1 song sidecar fallback if present
+        std::lock_guard<std::mutex> lock(mutex_);
+        bool anySong = false;
+        for (auto v : songSteps_) if (v >= 0) { anySong = true; break; }
+        if (!anySong) {
+            std::ifstream sf(utf8ToFsPath(dirPath) / "mr303_song.dat", std::ios::binary);
+            if (sf) {
+                uint32_t smagic = 0;
+                sf.read(reinterpret_cast<char*>(&smagic), 4);
+                if (smagic == 0x534F4E47u) {
+                    sf.read(reinterpret_cast<char*>(&songLoop_), sizeof(bool));
+                    sf.read(reinterpret_cast<char*>(songSteps_.data()), kSongMaxSteps);
+                    for (auto& v : songSteps_) {
+                        if (v < -1 || v >= kTotalPads) v = -1;
+                    }
                 }
             }
         }
     }
-    return f.good();
+    return ok;
 }
 
 // ---- 256-Step Song Arranger (Playback + Offline WAV & 320 kbps MP3 Export) ----

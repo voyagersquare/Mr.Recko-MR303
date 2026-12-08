@@ -5,7 +5,7 @@ Unicode True
 !include "x64.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "1.5.0"
+  !define APP_VERSION "1.6.0"
 !endif
 !ifndef EXE_PATH
   !define EXE_PATH "../dist/MrRecko-MR303.exe"

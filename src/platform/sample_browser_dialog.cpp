@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cwctype>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -225,7 +226,7 @@ void drawWaveformScope(HDC hdc,
         HGDIOBJ oldF = SelectObject(memDc, fontSmall);
         RECT tr{0, 0, w, h};
         DrawTextW(memDc, L"Select an audio file (WAV / AIFF / MP3 / FLAC) to view waveform & preview",
-                  -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                  -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(memDc, oldF);
     }
 
@@ -310,6 +311,7 @@ enum BrowserCtrlId : int {
     IDC_SB_DESKTOP,
     IDC_SB_MUSIC,
     IDC_SB_DOCS,
+    IDC_SB_FAVORITES,
     IDC_SB_PATH_EDIT,
     IDC_SB_GO,
     IDC_SB_FILTER_EDIT,
@@ -325,6 +327,7 @@ enum BrowserCtrlId : int {
 
 struct BrowserEntry {
     bool isDir = false;
+    bool isParentLink = false;
     std::wstring displayName;
     fs::path fullPath;
     uintmax_t fileSize = 0;
@@ -335,6 +338,69 @@ static bool g_autoPreviewPref = true;
 static bool g_loopPreviewPref = false;
 static int  g_volPreviewPref  = 85;
 
+fs::path getFavoritesStorePath() {
+    std::wstring base = getKnownFolderW(CSIDL_LOCAL_APPDATA);
+    if (!base.empty()) {
+        fs::path dir = fs::path(base) / L"Recko" / L"MrRecko-MR303" / L"mr303_data";
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        return dir / L"favorite_folders.txt";
+    }
+    return fs::path(L"favorite_folders.txt");
+}
+
+std::wstring normalizeDirKey(const fs::path& p) {
+    std::wstring s = toLowerW(p.wstring());
+    while (s.size() > 3 && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
+    return s;
+}
+
+std::vector<std::wstring> loadFavoriteFolders() {
+    std::vector<std::wstring> out;
+    std::ifstream f(getFavoritesStorePath());
+    if (!f) return out;
+    std::string line;
+    while (std::getline(f, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        if (line.empty()) continue;
+        std::wstring wp = utf8ToWide(line);
+        if (!wp.empty()) out.push_back(wp);
+    }
+    return out;
+}
+
+void saveFavoriteFolders(const std::vector<std::wstring>& favs) {
+    std::ofstream f(getFavoritesStorePath(), std::ios::trunc);
+    if (!f) return;
+    for (const auto& w : favs) {
+        if (!w.empty()) f << wideToUtf8(w) << "\n";
+    }
+}
+
+bool isFolderFavorite(const std::vector<std::wstring>& favs, const fs::path& p) {
+    std::wstring key = normalizeDirKey(p);
+    for (const auto& w : favs) {
+        if (normalizeDirKey(fs::path(w)) == key) return true;
+    }
+    return false;
+}
+
+void addFavoriteFolder(std::vector<std::wstring>& favs, const fs::path& p) {
+    if (isFolderFavorite(favs, p)) return;
+    std::wstring ws = p.wstring();
+    while (ws.size() > 3 && (ws.back() == L'\\' || ws.back() == L'/')) ws.pop_back();
+    favs.push_back(ws);
+    saveFavoriteFolders(favs);
+}
+
+void removeFavoriteFolder(std::vector<std::wstring>& favs, const fs::path& p) {
+    std::wstring key = normalizeDirKey(p);
+    favs.erase(std::remove_if(favs.begin(), favs.end(), [&](const std::wstring& w) {
+        return normalizeDirKey(fs::path(w)) == key;
+    }), favs.end());
+    saveFavoriteFolders(favs);
+}
+
 struct SampleBrowserState {
     HWND hwnd = nullptr;
     SP303Machine* machine = nullptr;
@@ -343,6 +409,7 @@ struct SampleBrowserState {
 
     fs::path currentDir;
     std::vector<BrowserEntry> entries;
+    std::vector<std::wstring> favorites;
     int selectedEntry = -1;
 
     // Decoded preview audio
@@ -357,9 +424,11 @@ struct SampleBrowserState {
 
     // Controls
     HWND cbDrive = nullptr;
+    HWND btnFavorites = nullptr;
     HWND edPath = nullptr;
     HWND edFilter = nullptr;
     HWND lbFiles = nullptr;
+    WNDPROC origListProc = nullptr;
     HWND btnPlay = nullptr;
     HWND chkAuto = nullptr;
     HWND chkLoop = nullptr;
@@ -400,6 +469,7 @@ void populateFileList(SampleBrowserState& st) {
     if (st.currentDir.has_parent_path() && st.currentDir.parent_path() != st.currentDir) {
         BrowserEntry up{};
         up.isDir = true;
+        up.isParentLink = true;
         up.displayName = L"[..]  (Parent Folder)";
         up.fullPath = st.currentDir.parent_path();
         st.entries.push_back(std::move(up));
@@ -421,7 +491,8 @@ void populateFileList(SampleBrowserState& st) {
             if (!filterLower.empty() && fl.find(filterLower) == std::wstring::npos) continue;
             BrowserEntry e{};
             e.isDir = true;
-            e.displayName = L"[DIR]  " + fname;
+            bool fav = isFolderFavorite(st.favorites, it->path());
+            e.displayName = (fav ? L"★ [DIR]  " : L"[DIR]  ") + fname;
             e.fullPath = it->path();
             dirs.push_back(std::move(e));
         } else {
@@ -533,6 +604,109 @@ void acceptSelectedFile(SampleBrowserState& st) {
     st.done = true;
 }
 
+void showFavoritesPopupMenu(SampleBrowserState& st) {
+    RECT br{};
+    GetWindowRect(st.btnFavorites, &br);
+    HMENU hMenu = CreatePopupMenu();
+
+    constexpr UINT kBaseJump = 1000;
+    constexpr UINT kBaseRem  = 2000;
+    constexpr UINT kAddCurr  = 3001;
+
+    if (st.favorites.empty()) {
+        AppendMenuW(hMenu, MF_STRING | MF_GRAYED, 0, L"(No favorite folders yet — right-click a folder to add)");
+    } else {
+        for (size_t i = 0; i < st.favorites.size() && i < 64; ++i) {
+            fs::path fp(st.favorites[i]);
+            std::wstring name = fp.filename().wstring();
+            if (name.empty()) name = fp.wstring();
+            std::wstring lbl = L"★  " + name + L"   (" + fp.wstring() + L")";
+            AppendMenuW(hMenu, MF_STRING, kBaseJump + static_cast<UINT>(i), lbl.c_str());
+        }
+    }
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+    bool curFav = isFolderFavorite(st.favorites, st.currentDir);
+    AppendMenuW(hMenu, MF_STRING, kAddCurr,
+                curFav ? L"✕  Remove Current Folder from Favorites"
+                       : L"+  Add Current Folder to Favorites");
+
+    if (!st.favorites.empty()) {
+        HMENU hRem = CreatePopupMenu();
+        for (size_t i = 0; i < st.favorites.size() && i < 64; ++i) {
+            fs::path fp(st.favorites[i]);
+            std::wstring name = fp.filename().wstring();
+            if (name.empty()) name = fp.wstring();
+            std::wstring lbl = name + L"  (" + fp.wstring() + L")";
+            AppendMenuW(hRem, MF_STRING, kBaseRem + static_cast<UINT>(i), lbl.c_str());
+        }
+        AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hRem), L"Remove Favorite");
+    }
+
+    UINT cmd = TrackPopupMenu(hMenu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+                              br.left, br.bottom + 2, 0, st.hwnd, nullptr);
+    DestroyMenu(hMenu);
+
+    if (cmd == kAddCurr) {
+        if (curFav) removeFavoriteFolder(st.favorites, st.currentDir);
+        else addFavoriteFolder(st.favorites, st.currentDir);
+        populateFileList(st);
+    } else if (cmd >= kBaseJump && cmd < kBaseJump + st.favorites.size()) {
+        fs::path target(st.favorites[cmd - kBaseJump]);
+        std::error_code ec;
+        if (fs::is_directory(target, ec)) {
+            st.currentDir = target;
+            populateFileList(st);
+        }
+    } else if (cmd >= kBaseRem && cmd < kBaseRem + st.favorites.size()) {
+        fs::path target(st.favorites[cmd - kBaseRem]);
+        removeFavoriteFolder(st.favorites, target);
+        populateFileList(st);
+    }
+}
+
+LRESULT CALLBACK fileListSubclassProc(HWND lb, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<SampleBrowserState*>(GetWindowLongPtrW(lb, GWLP_USERDATA));
+    if (st && msg == WM_RBUTTONDOWN) {
+        int x = GET_X_LPARAM(lp);
+        int y = GET_Y_LPARAM(lp);
+        LRESULT res = SendMessageW(lb, LB_ITEMFROMPOINT, 0, MAKELPARAM(x, y));
+        int idx = LOWORD(res);
+        bool outside = (HIWORD(res) != 0);
+        if (!outside && idx >= 0 && idx < static_cast<int>(st->entries.size())) {
+            SendMessageW(lb, LB_SETCURSEL, idx, 0);
+            st->selectedEntry = idx;
+            const BrowserEntry& e = st->entries[idx];
+            if (e.isDir && !e.isParentLink) {
+                POINT pt{x, y};
+                ClientToScreen(lb, &pt);
+                HMENU hPop = CreatePopupMenu();
+                bool fav = isFolderFavorite(st->favorites, e.fullPath);
+                AppendMenuW(hPop, MF_STRING, 1, fav ? L"✕  Remove folder from Favorites"
+                                                    : L"★  Add folder to Favorites");
+                AppendMenuW(hPop, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(hPop, MF_STRING, 2, L"Open Folder");
+                UINT cmd = TrackPopupMenu(hPop, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+                                          pt.x, pt.y, 0, st->hwnd, nullptr);
+                DestroyMenu(hPop);
+                if (cmd == 1) {
+                    if (fav) removeFavoriteFolder(st->favorites, e.fullPath);
+                    else addFavoriteFolder(st->favorites, e.fullPath);
+                    populateFileList(*st);
+                    if (idx < static_cast<int>(st->entries.size())) {
+                        SendMessageW(lb, LB_SETCURSEL, idx, 0);
+                        st->selectedEntry = idx;
+                    }
+                } else if (cmd == 2) {
+                    st->currentDir = e.fullPath;
+                    populateFileList(*st);
+                }
+                return 0;
+            }
+        }
+    }
+    return CallWindowProcW(st ? st->origListProc : DefWindowProcW, lb, msg, wp, lp);
+}
+
 LRESULT CALLBACK sampleBrowserProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* st = reinterpret_cast<SampleBrowserState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     switch (msg) {
@@ -541,6 +715,7 @@ LRESULT CALLBACK sampleBrowserProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             st = reinterpret_cast<SampleBrowserState*>(cs->lpCreateParams);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
             st->hwnd = hwnd;
+            st->favorites = loadFavoriteFolders();
             enableDarkTitleBar(hwnd);
 
             st->fontUi    = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
@@ -557,7 +732,7 @@ LRESULT CALLBACK sampleBrowserProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return c;
             };
 
-            // Row 1: Drive picker + Quick Folders + Up + Search Filter
+            // Row 1: Drive picker + Up + Desktop + Music + Documents + ★ Favorites + Search Filter
             st->cbDrive = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 14, 14, 72, 220, IDC_SB_DRIVE);
             wchar_t drives[256]{};
             if (GetLogicalDriveStringsW(255, drives) > 0) {
@@ -571,11 +746,12 @@ LRESULT CALLBACK sampleBrowserProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             mk(L"BUTTON", L"Desktop", BS_PUSHBUTTON, 158, 14, 76, 26, IDC_SB_DESKTOP);
             mk(L"BUTTON", L"Music", BS_PUSHBUTTON, 240, 14, 68, 26, IDC_SB_MUSIC);
             mk(L"BUTTON", L"Documents", BS_PUSHBUTTON, 314, 14, 88, 26, IDC_SB_DOCS);
+            st->btnFavorites = mk(L"BUTTON", L"★ Favorites ▾", BS_PUSHBUTTON, 408, 14, 114, 26, IDC_SB_FAVORITES);
 
-            HWND lblF = mk(L"STATIC", L"Filter:", SS_RIGHT | SS_CENTERIMAGE, 540, 14, 46, 26, 0);
+            HWND lblF = mk(L"STATIC", L"Filter:", SS_RIGHT | SS_CENTERIMAGE, 534, 14, 48, 26, 0);
             SendMessageW(lblF, WM_SETFONT, reinterpret_cast<WPARAM>(st->fontSmall), TRUE);
             st->edFilter = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                                           592, 14, 214, 26, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SB_FILTER_EDIT)),
+                                           588, 14, 218, 26, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SB_FILTER_EDIT)),
                                            GetModuleHandleW(nullptr), nullptr);
             SendMessageW(st->edFilter, WM_SETFONT, reinterpret_cast<WPARAM>(st->fontUi), TRUE);
 
@@ -586,12 +762,15 @@ LRESULT CALLBACK sampleBrowserProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(st->edPath, WM_SETFONT, reinterpret_cast<WPARAM>(st->fontUi), TRUE);
             mk(L"BUTTON", L"Go", BS_PUSHBUTTON, 746, 48, 60, 26, IDC_SB_GO);
 
-            // Row 3: Audio File List
+            // Row 3: Audio File List (subclassed for right-click "Add folder to Favorites"!)
             st->lbFiles = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
                                           WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
                                           14, 82, 792, 276, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SB_LIST)),
                                           GetModuleHandleW(nullptr), nullptr);
             SendMessageW(st->lbFiles, WM_SETFONT, reinterpret_cast<WPARAM>(st->fontUi), TRUE);
+            SetWindowLongPtrW(st->lbFiles, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+            st->origListProc = reinterpret_cast<WNDPROC>(
+                SetWindowLongPtrW(st->lbFiles, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(fileListSubclassProc)));
 
             // Row 4: Interactive Waveform Display area (custom-painted!)
             st->rcWave = RECT{14, 368, 806, 514};
@@ -695,6 +874,9 @@ LRESULT CALLBACK sampleBrowserProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         if (!p.empty()) { st->currentDir = p; populateFileList(*st); }
                         break;
                     }
+                    case IDC_SB_FAVORITES:
+                        showFavoritesPopupMenu(*st);
+                        break;
                     case IDC_SB_GO: {
                         wchar_t pbuf[1024]{};
                         GetWindowTextW(st->edPath, pbuf, 1024);

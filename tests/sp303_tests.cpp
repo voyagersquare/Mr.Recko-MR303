@@ -438,6 +438,39 @@ int main() {
         fs::remove(sineWav);
     }
 
-    std::cout << "\nALL RECKO MR. MR303 DSP, SYNC, TEMPO, MARK, AUDITION, SONG ARRANGER & UI TESTS PASSED!\n";
+    // 12. Portable .mr303 Project Save / Save As / Open Round-Trip (Samples, MARK, Patterns, 256 Song Steps, FX & BPM)
+    {
+        SP303Machine srcProj;
+        srcProj.powerOn(true);
+        srcProj.resetFactoryData();
+        // Set a custom MARK start/end on Bank A Pad 1, arrange song steps, activate Vinyl Sim FX, adjust knob & BPM
+        check(srcProj.setPadStartEnd(0, 0, 200, 1800, false), "Set custom MARK range before saving .mr303 project");
+        srcProj.setSongStep(0, 0);
+        srcProj.setSongStep(3, 0);
+        srcProj.setSongLoop(false);
+        srcProj.onButtonDown(ui::BTN_VINYL_SIM); srcProj.onButtonUp(ui::BTN_VINYL_SIM);
+        srcProj.onKnobChanged(ui::KNOB_CTRL1, 0.77f);
+
+        std::string projFile = (tmpDir / "moj_projekt_ćčžšđ.mr303").string();
+        check(srcProj.saveProjectToFile(projFile), "saveProjectToFile writes portable .mr303 project with UTF-8 filename");
+        check(fs::exists(projFile) && fs::file_size(projFile) > 1000, "Saved .mr303 project file exists and is non-empty");
+
+        SP303Machine dstProj;
+        dstProj.powerOn(true);
+        check(!dstProj.sampleSlot(0).hasData, "Fresh machine launches empty before opening project");
+        check(dstProj.loadProjectFromFile(projFile), "loadProjectFromFile loads portable .mr303 project cleanly");
+        check(dstProj.sampleSlot(0).hasData && dstProj.sampleSlot(0).markActive &&
+              dstProj.sampleSlot(0).startFrame == 200 && dstProj.sampleSlot(0).endFrame == 1800,
+              "Opened .mr303 project preserves samples and exact MARK Start/End points");
+        auto sSnap = dstProj.getSongSnapshot();
+        check(sSnap.filledSteps == 2 && sSnap.steps[0] == 0 && sSnap.steps[3] == 0 && !sSnap.loop,
+              "Opened .mr303 project preserves 256-step Song Arranger & loop setting");
+        auto uiSnap = dstProj.getUiSnapshot();
+        check(uiSnap.activeEffect == EffectType::VinylSim && std::fabs(uiSnap.knobValues[ui::KNOB_CTRL1] - 0.77f) < 0.01f,
+              "Opened .mr303 project preserves active FX and knob values");
+        fs::remove(projFile);
+    }
+
+    std::cout << "\nALL RECKO MR. MR303 DSP, SYNC, TEMPO, MARK, AUDITION, SONG ARRANGER, PROJECTS & UI TESTS PASSED!\n";
     return 0;
 }

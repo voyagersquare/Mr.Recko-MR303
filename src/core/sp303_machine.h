@@ -89,9 +89,11 @@ public:
     void setSmartMediaDir(const std::string& dirPath);
     bool importCardFolderWavs(int destBank0to3);
 
-    // Save/Load complete machine state to/from folder
+    // Save/Load complete machine state to/from folder or single .mr303 project file
     bool saveStateToDir(const std::string& dirPath);
     bool loadStateFromDir(const std::string& dirPath);
+    bool saveProjectToFile(const std::string& filePath);
+    bool loadProjectFromFile(const std::string& filePath);
 
     // MIDI Input (called from WinMM MIDI callback thread)
     void onMidiShortMessage(uint8_t status, uint8_t data1, uint8_t data2);
