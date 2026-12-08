@@ -19,7 +19,14 @@ jobs:
         run: .\build\Release\mr303_tests.exe
       - name: Build Windows 11 Installer (NSIS x64)
         run: |
-          $nsis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          $nsis = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
+          if (-not $nsis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            $nsis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+          if (-not $nsis) {
+            choco install -y nsis --no-progress
+            $nsis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
           & $nsis /DEXE_PATH="..\build\Release\MrRecko-MR303.exe" /DICO_PATH="..\assets\recko_mr303.ico" /DOUT_PATH="..\build\Release\Recko-MrRecko-MR303-Setup.exe" installer\mr303_installer.nsi
       - name: Upload Windows 11 Installer & Standalone Executable
         uses: actions/upload-artifact@v4
