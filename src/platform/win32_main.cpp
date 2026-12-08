@@ -1644,6 +1644,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
         BOOL darkMode = TRUE;
         DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &darkMode, sizeof(darkMode));
 
+        // Open by default in Window Size: Large (96% work-area height, centered on screen)
+        setWindowScale(app, 0.96);
+
         // Start WASAPI audio & auto-connect ALL MIDI controllers!
         startAudioEngine(app);
         refreshAndOpenMidiDevices(app);
