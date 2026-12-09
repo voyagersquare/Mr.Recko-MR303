@@ -11,6 +11,7 @@
 #include <commdlg.h>
 #include <dwmapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 
 #include "platform/song_arranger_window.h"
 #include "platform/resource.h"
@@ -202,8 +203,6 @@ void drawSp303Button(HDC hdc, HFONT font, const RECT& r, const wchar_t* text,
 }
 
 std::string saveSongDialog(HWND hwnd, bool isMp3) {
-    wchar_t fileBuf[MAX_PATH * 2]{};
-    wcsncpy(fileBuf, isMp3 ? L"MR303_Song.mp3" : L"MR303_Song.wav", MAX_PATH * 2 - 1);
     std::wstring initDirW;
     wchar_t docsBuf[MAX_PATH]{};
     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, SHGFP_TYPE_CURRENT, docsBuf)) && docsBuf[0]) {
@@ -212,23 +211,49 @@ std::string saveSongDialog(HWND hwnd, bool isMp3) {
         std::filesystem::create_directories(expDir, ec);
         initDirW = expDir.wstring();
     }
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = hwnd;
-    if (isMp3) {
-        ofn.lpstrFilter = L"MP3 Audio (320 kbps Stereo) (*.mp3)\0*.mp3\0";
-        ofn.lpstrDefExt = L"mp3";
-        ofn.lpstrTitle  = L"Export 256-Step Song as MP3";
-    } else {
-        ofn.lpstrFilter = L"WAVE Audio (16-bit 44.1 kHz Stereo) (*.wav)\0*.wav\0";
-        ofn.lpstrDefExt = L"wav";
-        ofn.lpstrTitle  = L"Export 256-Step Song as WAV";
+
+    IFileSaveDialog* pfd = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_IFileSaveDialog, reinterpret_cast<void**>(&pfd))) && pfd) {
+        DWORD opts = 0;
+        if (SUCCEEDED(pfd->GetOptions(&opts))) {
+            pfd->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT);
+        }
+        if (isMp3) {
+            static const COMDLG_FILTERSPEC kMp3[] = { { L"MP3 Audio (320 kbps Stereo) (*.mp3)", L"*.mp3" } };
+            pfd->SetFileTypes(1, kMp3);
+            pfd->SetDefaultExtension(L"mp3");
+            pfd->SetFileName(L"MR303_Song.mp3");
+            pfd->SetTitle(L"Export 256-Step Song as MP3");
+        } else {
+            static const COMDLG_FILTERSPEC kWav[] = { { L"WAVE Audio (16-bit 44.1 kHz Stereo) (*.wav)", L"*.wav" } };
+            pfd->SetFileTypes(1, kWav);
+            pfd->SetDefaultExtension(L"wav");
+            pfd->SetFileName(L"MR303_Song.wav");
+            pfd->SetTitle(L"Export 256-Step Song as WAV");
+        }
+        if (!initDirW.empty()) {
+            IShellItem* psiFolder = nullptr;
+            if (SUCCEEDED(SHCreateItemFromParsingName(initDirW.c_str(), nullptr, IID_IShellItem, reinterpret_cast<void**>(&psiFolder))) && psiFolder) {
+                pfd->SetFolder(psiFolder);
+                pfd->SetDefaultFolder(psiFolder);
+                psiFolder->Release();
+            }
+        }
+        std::string res;
+        if (SUCCEEDED(pfd->Show(hwnd))) {
+            IShellItem* psiRes = nullptr;
+            if (SUCCEEDED(pfd->GetResult(&psiRes)) && psiRes) {
+                PWSTR pszPath = nullptr;
+                if (SUCCEEDED(psiRes->GetDisplayName(SIGDN_FILESYSPATH, &pszPath)) && pszPath) {
+                    res = w2u(pszPath);
+                    CoTaskMemFree(pszPath);
+                }
+                psiRes->Release();
+            }
+        }
+        pfd->Release();
+        return res;
     }
-    ofn.lpstrFile = fileBuf;
-    ofn.nMaxFile = MAX_PATH * 2;
-    if (!initDirW.empty()) ofn.lpstrInitialDir = initDirW.c_str();
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER;
-    if (GetSaveFileNameW(&ofn)) return w2u(fileBuf);
     return {};
 }
 

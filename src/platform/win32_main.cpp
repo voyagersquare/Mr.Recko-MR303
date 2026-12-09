@@ -14,6 +14,7 @@
 #include <ole2.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 
 #include "core/midi_mapper.h"
 #include "core/sp303_machine.h"
@@ -945,62 +946,95 @@ std::string openAudioFileDialog(HWND hwnd) {
     return {};
 }
 
+std::string runModernFileDialog(HWND hwnd,
+                                bool isSave,
+                                const wchar_t* title,
+                                const std::wstring& defaultName,
+                                const wchar_t* defaultExt,
+                                const COMDLG_FILTERSPEC* filters,
+                                UINT filterCount,
+                                const std::string& forceDirUtf8) {
+    std::wstring dirW = utf8ToWide(forceDirUtf8);
+    if (!dirW.empty()) {
+        std::error_code ec;
+        fs::create_directories(fs::path(dirW), ec);
+    }
+
+    IFileDialog* pfd = nullptr;
+    HRESULT hr = isSave
+        ? CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_IFileSaveDialog, reinterpret_cast<void**>(&pfd))
+        : CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_IFileOpenDialog, reinterpret_cast<void**>(&pfd));
+    if (SUCCEEDED(hr) && pfd) {
+        DWORD opts = 0;
+        if (SUCCEEDED(pfd->GetOptions(&opts))) {
+            opts |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+            if (isSave) opts |= FOS_OVERWRITEPROMPT;
+            else        opts |= FOS_FILEMUSTEXIST;
+            pfd->SetOptions(opts);
+        }
+        if (title) pfd->SetTitle(title);
+        if (filters && filterCount > 0) {
+            pfd->SetFileTypes(filterCount, filters);
+            pfd->SetFileTypeIndex(1);
+        }
+        if (defaultExt && *defaultExt) pfd->SetDefaultExtension(defaultExt);
+        if (isSave && !defaultName.empty()) pfd->SetFileName(defaultName.c_str());
+
+        if (!dirW.empty()) {
+            IShellItem* psiFolder = nullptr;
+            if (SUCCEEDED(SHCreateItemFromParsingName(dirW.c_str(), nullptr, IID_IShellItem, reinterpret_cast<void**>(&psiFolder))) && psiFolder) {
+                // SetFolder() FORCES the exact folder even when Windows ComDlg32 LastVisitedPidlMRU remembers Desktop!
+                pfd->SetFolder(psiFolder);
+                pfd->SetDefaultFolder(psiFolder);
+                psiFolder->Release();
+            }
+        }
+
+        std::string resultUtf8;
+        if (SUCCEEDED(pfd->Show(hwnd))) {
+            IShellItem* psiResult = nullptr;
+            if (SUCCEEDED(pfd->GetResult(&psiResult)) && psiResult) {
+                PWSTR pszPath = nullptr;
+                if (SUCCEEDED(psiResult->GetDisplayName(SIGDN_FILESYSPATH, &pszPath)) && pszPath) {
+                    resultUtf8 = wideToUtf8(pszPath);
+                    CoTaskMemFree(pszPath);
+                }
+                psiResult->Release();
+            }
+        }
+        pfd->Release();
+        return resultUtf8;
+    }
+    return {};
+}
+
 std::string saveWavFileDialog(HWND hwnd,
                               const std::wstring& defaultName,
                               const wchar_t* title = L"Export RECKO — Mr. Recko MR303 WAV",
                               const std::string& initialDirUtf8 = {}) {
-    wchar_t fileBuf[MAX_PATH * 2]{};
-    wcsncpy(fileBuf, defaultName.c_str(), MAX_PATH * 2 - 1);
-    std::wstring initDirW = utf8ToWide(initialDirUtf8);
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = hwnd;
-    ofn.lpstrFilter = L"WAVE Audio (*.wav)\0*.wav\0";
-    ofn.lpstrDefExt = L"wav";
-    ofn.lpstrFile = fileBuf;
-    ofn.nMaxFile = MAX_PATH * 2;
-    if (!initDirW.empty()) ofn.lpstrInitialDir = initDirW.c_str();
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER;
-    ofn.lpstrTitle = title;
-    if (GetSaveFileNameW(&ofn)) return wideToUtf8(fileBuf);
-    return {};
+    static const COMDLG_FILTERSPEC kFilters[] = {
+        { L"WAVE Audio (*.wav)", L"*.wav" }
+    };
+    return runModernFileDialog(hwnd, true, title, defaultName, L"wav", kFilters, 1, initialDirUtf8);
 }
 
 std::string openProjectFileDialog(HWND hwnd, const std::string& initialDirUtf8 = {}) {
-    wchar_t fileBuf[MAX_PATH * 2]{};
-    std::wstring initDirW = utf8ToWide(initialDirUtf8);
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = hwnd;
-    ofn.lpstrFilter = L"Mr. Recko MR303 Project (*.mr303)\0*.mr303\0All Files (*.*)\0*.*\0";
-    ofn.lpstrFile = fileBuf;
-    ofn.nMaxFile = MAX_PATH * 2;
-    if (!initDirW.empty()) ofn.lpstrInitialDir = initDirW.c_str();
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
-    ofn.lpstrTitle = L"Open Mr. Recko MR303 Project";
-    if (GetOpenFileNameW(&ofn)) return wideToUtf8(fileBuf);
-    return {};
+    static const COMDLG_FILTERSPEC kFilters[] = {
+        { L"Mr. Recko MR303 Project (*.mr303)", L"*.mr303" },
+        { L"All Files (*.*)", L"*.*" }
+    };
+    return runModernFileDialog(hwnd, false, L"Open Mr. Recko MR303 Project", L"", L"mr303", kFilters, 2, initialDirUtf8);
 }
 
 std::string saveProjectFileDialog(HWND hwnd,
                                   const std::wstring& defaultName,
                                   const wchar_t* title,
                                   const std::string& initialDirUtf8 = {}) {
-    wchar_t fileBuf[MAX_PATH * 2]{};
-    wcsncpy(fileBuf, defaultName.c_str(), MAX_PATH * 2 - 1);
-    std::wstring initDirW = utf8ToWide(initialDirUtf8);
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = hwnd;
-    ofn.lpstrFilter = L"Mr. Recko MR303 Project (*.mr303)\0*.mr303\0All Files (*.*)\0*.*\0";
-    ofn.lpstrDefExt = L"mr303";
-    ofn.lpstrFile = fileBuf;
-    ofn.nMaxFile = MAX_PATH * 2;
-    if (!initDirW.empty()) ofn.lpstrInitialDir = initDirW.c_str();
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER;
-    ofn.lpstrTitle = title;
-    if (GetSaveFileNameW(&ofn)) return wideToUtf8(fileBuf);
-    return {};
+    static const COMDLG_FILTERSPEC kFilters[] = {
+        { L"Mr. Recko MR303 Project (*.mr303)", L"*.mr303" },
+        { L"All Files (*.*)", L"*.*" }
+    };
+    return runModernFileDialog(hwnd, true, title, defaultName, L"mr303", kFilters, 2, initialDirUtf8);
 }
 
 void toggleFullscreen(AppState& app) {
@@ -1087,9 +1121,9 @@ void showTopPopupMenu(AppState& app, int menuIdx, POINT screenPt) {
         }
         AppendMenuW(hPop, MF_POPUP, reinterpret_cast<UINT_PTR>(hRecent), L"Open &Recent Project");
 
-        AppendMenuW(hPop, MF_STRING, IDM_FILE_SAVE_PROJECT,    L"&Save Project\tCtrl+S");
         AppendMenuW(hPop, MF_STRING, IDM_FILE_SAVE_PROJECT_AS, L"Save &Project As...\tCtrl+Shift+S");
-        AppendMenuW(hPop, MF_STRING, IDM_FILE_SAVE_AS,         L"Save &As...");
+        AppendMenuW(hPop, MF_STRING | (app.currentProjectPath.empty() ? MF_GRAYED : 0),
+                    IDM_FILE_SAVE_PROJECT, L"&Save Project\tCtrl+S");
         AppendMenuW(hPop, MF_STRING, IDM_FILE_OPEN_DOCS_DIR,   L"Open Mr. Recko MR303 &Folder (Documents)...");
         AppendMenuW(hPop, MF_SEPARATOR, 0, nullptr);
 
@@ -1232,13 +1266,11 @@ void showShortcutsDialog(HWND hwnd) {
 
 bool saveProjectAsInteractive(AppState& app, HWND hwnd, const wchar_t* dlgTitle) {
     std::wstring defName = L"MR303_Project.mr303";
-    std::string initDir = app.userProjectsDir;
     if (!app.currentProjectPath.empty()) {
         fs::path curP(utf8ToWide(app.currentProjectPath));
         if (curP.has_filename()) defName = curP.filename().wstring();
-        if (curP.has_parent_path()) initDir = wideToUtf8(curP.parent_path().wstring());
     }
-    std::string p = saveProjectFileDialog(hwnd, defName, dlgTitle, initDir);
+    std::string p = saveProjectFileDialog(hwnd, defName, dlgTitle, app.userProjectsDir);
     if (p.empty()) return false;
     if (app.machine.saveProjectToFile(p)) {
         app.currentProjectPath = p;
@@ -1788,7 +1820,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 showShortcutsDialog(hwnd);
             } else if (cmd == IDM_HELP_ABOUT) {
                 MessageBoxW(hwnd,
-                    L"RECKO — Mr. Recko MR303 (v1.7)\n"
+                    L"RECKO — Mr. Recko MR303 (v1.7.1)\n"
                     L"Hardware-Accurate Standalone Phrase Sampler for Windows 11\n\n"
                     L"• 1:1 3D Blender Cycles Photorealistic UI (RECKO / Mr. Recko MR303)\n"
                     L"• My Documents Workspace: Documents\\Mr. Recko MR303\\ (Projects, auto-copied Samples, Exports)\n"
